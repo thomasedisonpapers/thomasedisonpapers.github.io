@@ -17,15 +17,19 @@ $Log = Join-Path $Work ("logs\publish-" + (Get-Date -Format "yyyy-MM-dd") + ".lo
 function Write-Log([string]$Text) { "$(Get-Date -Format s) $Text" | Add-Content -Path $Log -Encoding UTF8 }
 
 # Keep argument boundaries for paths containing spaces and use the program's exit code to detect failure.
-function Invoke-Step([string]$Name, [string]$Exe, [string[]]$Arguments) {
+function Invoke-Step([string]$Name, [string]$Exe, [string[]]$Arguments, [int[]]$Warnings = @()) {
     Write-Log $Name
     if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "$Exe not found" }
     & {
         $ErrorActionPreference = "Continue"
         & $Exe @Arguments 2>&1
     } | ForEach-Object { $_.ToString() } | Add-Content -LiteralPath $Log -Encoding UTF8
+    if ($Warnings -contains $LASTEXITCODE) { Write-Log "WARNING: $Name finished incomplete (exit code $LASTEXITCODE); see above"; return }
     if ($LASTEXITCODE -ne 0) { throw "$Name failed with exit code $LASTEXITCODE" }
 }
+
+# publish's code for "written, but some documents or PDFs left out", which must not hold back everything else.
+$PublishIncomplete = 3
 
 # One run at a time: the first publish of every folder takes far longer than the schedule's interval.
 $lock = New-Object System.Threading.Mutex($false, "Global\EdisonSitePublish")
@@ -41,7 +45,7 @@ try {
         "--db", "data/extraction.db", "--out", $Folders)
     Invoke-Step "publishing" $python @("-m", "edison_pipeline.cli", "publish", "--db", "data/extraction.db",
         "--bucket-uri", "file://./data/bucket", "--out", $Dataset, "--folders", $Folders,
-        "--exports", "data/exports/new", "--site-url", $SiteUrl)
+        "--exports", "data/exports/new", "--site-url", $SiteUrl) @($PublishIncomplete)
     Invoke-Step "publishing account books and notebooks" $python @("-m", "edison_pipeline.cli", "publish-volumes", "--db", "data/extraction.db",
         "--bucket-uri", "file://./data/bucket", "--out", $Dataset)
     $env:PYTHONPATH = $null
