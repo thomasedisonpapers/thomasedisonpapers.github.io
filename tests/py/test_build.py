@@ -1,5 +1,6 @@
 """The builder: one tokenizer with the site, ours-first merging, and refusing any build that would publish something wrong."""
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -361,26 +362,62 @@ def test_only_each_documents_first_thumbnail_is_downloaded(dataset):
         f"local/E2002AA{c}/thumb/0001.jpg" for c in "ABC"]
 
 
-def test_the_deploy_downloads_records_and_first_thumbnails_but_no_scans(dataset, monkeypatch):
+def _hub(dataset, monkeypatch, blob=lambda path: "v1"):
+    """A public dataset of the fixture's files; returns the list of files each build downloaded."""
     import huggingface_hub
+    source = dataset / "dataset"
     asked = []
-    listing = sorted(_listing(dataset))
 
     class FakeApi:
         def dataset_info(self, repo, token):
             return type("Info", (), {"id": repo, "sha": "abc123", "private": False, "gated": False})()
 
-        def list_repo_files(self, repo, repo_type, revision, token):
-            return listing
+        def list_repo_tree(self, repo, repo_type, revision, recursive, token):
+            return [type("File", (), {"path": path, "blob_id": blob(path)})() for path in sorted(_listing(dataset))
+                    if (source / path).is_file()]
 
-    def fake_snapshot(repo, allow_patterns, **options):
-        asked.extend(allow_patterns)
-        return str(dataset / "dataset")
+    def fake_download(repo, path, repo_type, revision, local_dir, token):
+        asked.append(path)
+        target = Path(local_dir) / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / path, target)
+        return str(target)
 
     monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
-    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    return asked
+
+
+def test_the_deploy_downloads_records_and_first_thumbnails_but_no_scans(dataset, monkeypatch):
+    asked = _hub(dataset, monkeypatch)
     build.download_public_dataset("org/repo", dataset / "cache")
-    assert not [p for p in asked if "/view/" in p or "/full/" in p or p.endswith((".pdf", "**"))]
+    assert not [p for p in asked if "/view/" in p or "/full/" in p or p.endswith(".pdf")]
+
+
+def test_a_file_unchanged_since_the_last_build_is_not_downloaded_again(dataset, monkeypatch):
+    asked = _hub(dataset, monkeypatch)
+    build.download_public_dataset("org/repo", dataset / "cache")
+    asked.clear()
+    build.download_public_dataset("org/repo", dataset / "cache")
+    assert asked == []
+
+
+def test_a_changed_file_is_downloaded_again(dataset, monkeypatch):
+    version = {"local/E2002AAB/record.json": "v1"}
+    asked = _hub(dataset, monkeypatch, blob=lambda path: version.get(path, "v1"))
+    build.download_public_dataset("org/repo", dataset / "cache")
+    asked.clear()
+    version["local/E2002AAB/record.json"] = "v2"
+    build.download_public_dataset("org/repo", dataset / "cache")
+    assert asked == ["local/E2002AAB/record.json"]
+
+
+def test_a_file_removed_from_the_dataset_leaves_the_builds_copy(dataset, monkeypatch):
+    _hub(dataset, monkeypatch)
+    build.download_public_dataset("org/repo", dataset / "cache")
+    (dataset / "dataset" / "local" / "E2002AAC" / "thumb" / "0001.jpg").unlink()
+    directory, _, _ = build.download_public_dataset("org/repo", dataset / "cache")
+    assert not (directory / "local" / "E2002AAC" / "thumb" / "0001.jpg").exists()
 
 
 def _related(tmp, model="arctic-embed-s", near=None):

@@ -91,6 +91,12 @@ jobs:
             404) ;;
             *) echo "Could not read the live archive counts (HTTP $status)." >&2; exit 1 ;;
           esac
+      # The last build's copy of the dataset, so only files changed since then are downloaded.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/hf-cache
+          key: hf-dataset-${{ github.run_id }}
+          restore-keys: hf-dataset-
       - name: Build the public site
         shell: bash
         env:

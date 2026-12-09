@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import html
 import json
@@ -998,20 +999,54 @@ def first_thumbnails(dataset: Path, listing: set[str]) -> list[str]:
 
 def download_public_dataset(repo: str, cache: Path) -> tuple[Path, str, set[str]]:
     """Uses the same immutable public dataset revision for the build and browser downloads, fetching records and first thumbnails only."""
-    from huggingface_hub import HfApi, snapshot_download
+    from huggingface_hub import HfApi
 
     api = HfApi()
     info = api.dataset_info(repo, token=False)
     if info.private or info.gated or not info.sha:
         raise BuildError("Pages needs a public, ungated Hugging Face dataset with a published revision")
-    listing = set(api.list_repo_files(info.id, repo_type="dataset", revision=info.sha, token=False))
-    fetch = dict(repo_type="dataset", revision=info.sha, cache_dir=cache, token=False)
-    directory = Path(snapshot_download(info.id, allow_patterns=RECORD_PATTERNS, **fetch))
-    thumbs = first_thumbnails(directory, listing)
-    if thumbs:
-        snapshot_download(info.id, allow_patterns=thumbs, **fetch)
-    logger.info("downloaded the records and %d first thumbnails of %d files", len(thumbs), len(listing))
+    # Each file's content ID, so a file the last build already holds is not fetched again.
+    tree = {item.path: item.blob_id for item in api.list_repo_tree(info.id, repo_type="dataset", revision=info.sha,
+                                                                    recursive=True, token=False)
+            if getattr(item, "blob_id", None)}
+    listing = set(tree)
+    directory = cache / "files"
+    state_path = cache / "synced.json"
+    state = read_json(state_path) if state_path.is_file() else {}
+    # A file gone from the dataset leaves the copy too, so a withdrawn record is never built again.
+    for path in [path for path in state if path not in tree]:
+        (directory / path).unlink(missing_ok=True)
+        del state[path]
+    fetched = 0
+    try:
+        fetched += _fetch_changed(api, info, directory, tree, state,
+                                  [path for path in tree if any(fnmatch.fnmatch(path, pattern) for pattern in RECORD_PATTERNS)])
+        thumbs = first_thumbnails(directory, listing)
+        fetched += _fetch_changed(api, info, directory, tree, state, thumbs)
+    finally:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+    logger.info("downloaded %d changed files for the records and %d first thumbnails of %d files",
+                fetched, len(thumbs), len(listing))
     return directory, f"https://huggingface.co/datasets/{info.id}/resolve/{info.sha}/", listing
+
+
+def _fetch_changed(api, info, directory: Path, tree: dict[str, str], state: dict[str, str], paths: list[str]) -> int:
+    """Downloads the files whose content changed since the last build, a few at a time, and records each one fetched."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from huggingface_hub import hf_hub_download
+
+    changed = sorted(path for path in paths if state.get(path) != tree[path] or not (directory / path).is_file())
+
+    def fetch(path: str) -> str:
+        hf_hub_download(info.id, path, repo_type="dataset", revision=info.sha, local_dir=directory, token=False)
+        return path
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for path in pool.map(fetch, changed):
+            state[path] = tree[path]
+    return len(changed)
 
 
 def main(argv=None) -> int:
