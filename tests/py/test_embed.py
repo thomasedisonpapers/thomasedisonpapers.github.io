@@ -87,6 +87,23 @@ def test_a_withdrawn_document_is_never_embedded(tmp_path):
     assert list(embed.wanted(dataset, "all")) == ["E2002AAA"]
 
 
+def test_an_incomplete_export_keeps_old_vectors_only_for_documents_it_left_out(tmp_path):
+    retained = _record("E2002AAB")
+    _run(tmp_path, [_record("E2002AAA"), retained, _record("E2002AAC"), _record("E2002AAD")])
+    store = tmp_path / "store"
+    documents = store / MODEL / "documents.jsonl"
+    prior = {entry["id"]: entry["keys"] for entry in map(json.loads, documents.read_text("utf-8").splitlines())}
+    partial = _dataset(tmp_path / "partial", [_record("E2002AAA")], withdrawn=("E2002AAC",))
+    omitted = partial / embed.upload.LEFT_OUT
+    omitted.parent.mkdir()
+    omitted.write_text('["E2002AAB", "E2002AAC"]', "utf-8")
+
+    embed.plan(partial, store, MODEL, preserve_missing_documents=True)
+    embed.collect(store, MODEL)
+    after = {entry["id"]: entry["keys"] for entry in map(json.loads, documents.read_text("utf-8").splitlines())}
+    assert after == {doc: prior[doc] for doc in ("E2002AAA", "E2002AAB")}
+
+
 def test_reviewer_fields_never_reach_a_passage(tmp_path):
     dataset = _dataset(tmp_path, [_record("E2002AAA", reviewer="Secret Reviewer", editors_notes="internal")])
     assert "Secret Reviewer" not in json.dumps(embed.wanted(dataset, "all"))

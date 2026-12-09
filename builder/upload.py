@@ -673,7 +673,7 @@ def _upload(dataset: Path, repo: str, api, *, dry_run: bool, embedding_model: st
     """Pre-uploads large files, commits the validated update to main in as few commits as Hugging Face accepts, and verifies the result."""
     from huggingface_hub import CommitOperationAdd, CommitOperationDelete
 
-    problems = check(dataset, embedding_model=embedding_model)
+    problems = check(dataset, embedding_model="none" if keep else embedding_model)
     if problems:
         raise UploadError(f"{len(problems)} problem(s), the first: " + "; ".join(problems[:5]))
     info = api.repo_info(repo, repo_type="dataset", revision="main")

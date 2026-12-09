@@ -526,6 +526,19 @@ def test_an_incomplete_export_keeps_the_documents_it_left_out_but_honors_withdra
     assert _incomplete_upload(tmp_path, ["E2002AAB", "E2002AAC"]) == {"E2002AAA", "E2002AAB", "E2002AAD"}
 
 
+def test_passages_for_a_retained_document_are_validated_against_the_restored_release(tmp_path):
+    old = _dataset(tmp_path / "old", documents=("E2002AAA", "E2002AAB"))
+    hub = FakeHub(cache=tmp_path / "cache")
+    upload.upload(old, "org/repo", hub)
+    partial = _dataset(tmp_path / "partial")
+    (partial / upload.LEFT_OUT).write_text('["E2002AAB"]', "utf-8")
+    _embeddings(partial, ids=("E2002AAA", "E2002AAB"))
+
+    upload.upload(partial, "org/repo", hub, preserve_missing_documents=True)
+    documents = hub.files["embeddings/arctic-embed-s/documents.jsonl"].splitlines()
+    assert {json.loads(line)["id"] for line in documents} == {"E2002AAA", "E2002AAB"}
+
+
 def test_a_document_deleted_in_review_comes_off_the_site_even_when_an_export_is_incomplete(tmp_path):
     # Regression: retaining every missing document would have kept E2073ACJ-ACM and E2080AAV public after their deletion.
     assert "E2002AAE" not in _incomplete_upload(tmp_path, ["E2002AAB"])

@@ -21,6 +21,7 @@ import numpy as np
 from filelock import FileLock
 
 import build
+import upload
 from passage import heading, key_of, passages
 
 logger = logging.getLogger("embed")
@@ -122,20 +123,39 @@ def stored_keys(root: Path) -> set[str]:
 
 
 def plan(dataset: Path, store: Path, model: str, *, scope: str = "approved", chunk: int = CHUNK_PASSAGES,
-         collections=MEANING_COLLECTIONS) -> dict:
+         collections=MEANING_COLLECTIONS, preserve_missing_documents: bool = False) -> dict:
     """Writes the passages not yet encoded as job-sized chunks, and the document list that `collect` will make current."""
     if model not in MODELS:
         raise EmbedError(f"unknown model {model!r}; choose from {', '.join(MODELS)}")
     root = store / model
     with FileLock(root / ".plan-collect.lock"):
-        return _plan(dataset, root, model, scope, chunk, collections)
+        return _plan(dataset, root, model, scope, chunk, collections, preserve_missing_documents)
 
 
-def _plan(dataset: Path, root: Path, model: str, scope: str, chunk: int, collections=MEANING_COLLECTIONS) -> dict:
+def _plan(dataset: Path, root: Path, model: str, scope: str, chunk: int, collections=MEANING_COLLECTIONS,
+          preserve_missing_documents: bool = False) -> dict:
     if set(collections) - VOLUME_COLLECTIONS:
         raise EmbedError(f"unknown collections: {sorted(set(collections) - VOLUME_COLLECTIONS)}")
     documents = wanted(dataset, scope, collections)
     have = stored_keys(root)
+    retained = {}
+    if preserve_missing_documents:
+        omitted = upload.left_out(dataset)
+        manifest = build.read_json(dataset / "local" / "manifest.json")
+        omitted.difference_update(manifest.get("withdrawn", []))
+        for folder in manifest.get("folders", {}).values():
+            omitted.difference_update(folder.get("documents", {}))
+        previous = root / "documents.jsonl"
+        if omitted and previous.exists():
+            # An incomplete export keeps the previous public text, so its collected passage keys must survive too.
+            for line in previous.read_text(encoding="utf-8").splitlines():
+                entry = json.loads(line)
+                doc, keys = entry["id"], entry["keys"]
+                if doc in omitted:
+                    if not have.issuperset(keys):
+                        raise EmbedError(f"cannot retain {doc}: previous passage vectors are missing")
+                    retained[doc] = keys
+                    documents.pop(doc, None)
     todo, seen = [], set()
     for pairs in documents.values():
         for key, text in pairs:
@@ -148,8 +168,10 @@ def _plan(dataset: Path, root: Path, model: str, scope: str, chunk: int, collect
         path = root / "todo" / f"chunk-{n:05d}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(p, ensure_ascii=False) + "\n" for p in todo[start:start + chunk]), encoding="utf-8")
-    _write_json(root / "plan.json", {"model": model, "scope": scope, "documents": {d: [k for k, _ in p] for d, p in documents.items()}})
-    summary = {"documents": len(documents), "passages": sum(len(p) for p in documents.values()), "to_encode": len(todo),
+    planned = {doc: [key for key, _ in pairs] for doc, pairs in documents.items()}
+    planned.update(retained)
+    _write_json(root / "plan.json", {"model": model, "scope": scope, "documents": dict(sorted(planned.items()))})
+    summary = {"documents": len(planned), "passages": sum(map(len, planned.values())), "to_encode": len(todo),
                "chunks": -(-len(todo) // chunk)}
     logger.info("planned %s", summary)
     return summary
@@ -426,6 +448,7 @@ def main(argv=None) -> int:
     parser.add_argument("--scope", choices=["approved", "transcribed", "all"], default="approved")
     parser.add_argument("--collections", default=",".join(sorted(MEANING_COLLECTIONS)),
                         help="Bound-volume collections to include, comma-separated (accounts, notebooks)")
+    parser.add_argument("--preserve-missing-documents", action="store_true", help="Keep collected passages for documents omitted by an incomplete export")
     parser.add_argument("--chunk", type=int, help="encode only this chunk number (a Slurm array index)")
     parser.add_argument("--batch", type=int, default=64)
     parser.add_argument("--backend", choices=["torch", "onnx"], default="torch",
@@ -446,7 +469,8 @@ def main(argv=None) -> int:
     try:
         if args.step == "plan":
             print(json.dumps(plan(args.dataset, args.store, args.model, scope=args.scope,
-                                  collections={c.strip() for c in args.collections.split(",") if c.strip()})))
+                                  collections={c.strip() for c in args.collections.split(",") if c.strip()},
+                                  preserve_missing_documents=args.preserve_missing_documents)))
         elif args.step == "encode":
             print(encode_chunks(args.store, args.model, encode, only=args.chunk))
         elif args.step == "collect":
@@ -466,7 +490,7 @@ def main(argv=None) -> int:
         else:
             result = related(args.store / args.model)
             _write_json(args.out or args.store / args.model / "related.json", result)
-    except (EmbedError, build.BuildError) as error:
+    except (EmbedError, build.BuildError, upload.UploadError) as error:
         logger.error("refused: %s", error)
         return 1
     return 0
