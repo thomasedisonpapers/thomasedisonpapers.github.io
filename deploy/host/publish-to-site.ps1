@@ -2,6 +2,8 @@
 # Run by the EdisonSitePublish task; it only reads the review platform's database, images and exports.
 #   powershell -ExecutionPolicy Bypass -File deploy\host\publish-to-site.ps1
 $ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 may not offer TLS 1.2, which GitHub and Hugging Face require.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Pipeline = Join-Path $HOME "edison-pipeline"
 # A worktree of edison-pipeline at the publisher's commit, so the review server's own checkout never changes.
@@ -11,6 +13,11 @@ $Work = Join-Path $HOME "edison-site"
 $Dataset = Join-Path $Work "dataset"
 $Folders = Join-Path $Work "folders.txt"
 $SiteUrl = "https://thomasedisonpapers.github.io"
+$SiteRepo = "thomasedisonpapers/thomasedisonpapers.github.io"
+$DatasetRepo = "thomasedisonpapers/edison-papers"
+$GitHubApi = "https://api.github.com"
+# Saved by set-dispatch-token.ps1, encrypted so only this Windows account can read it.
+$DispatchToken = Join-Path $Work "github-dispatch.token"
 New-Item -ItemType Directory -Force (Join-Path $Work "logs") | Out-Null
 $Log = Join-Path $Work ("logs\publish-" + (Get-Date -Format "yyyy-MM-dd") + ".log")
 
@@ -26,6 +33,31 @@ function Invoke-Step([string]$Name, [string]$Exe, [string[]]$Arguments, [int[]]$
     } | ForEach-Object { $_.ToString() } | Add-Content -LiteralPath $Log -Encoding UTF8
     if ($Warnings -contains $LASTEXITCODE) { Write-Log "WARNING: $Name finished incomplete (exit code $LASTEXITCODE); see above"; return }
     if ($LASTEXITCODE -ne 0) { throw "$Name failed with exit code $LASTEXITCODE" }
+}
+
+# The dataset's current commit, or "" when Hugging Face cannot say.
+function Get-DatasetRevision {
+    try { return [string](Invoke-RestMethod -Uri "https://huggingface.co/api/datasets/$DatasetRepo" -TimeoutSec 30).sha }
+    catch { Write-Log "could not read the dataset's revision: $($_.Exception.Message)"; return "" }
+}
+
+# Asks GitHub to rebuild the site now, because its schedule runs only about twice a day in practice.
+function Request-SiteRebuild([string]$Before, [string]$After) {
+    if (-not $After -or $After -eq $Before) { Write-Log "the dataset did not change; no site rebuild needed"; return }
+    if (-not (Test-Path -LiteralPath $DispatchToken -PathType Leaf)) {
+        Write-Log "no GitHub token saved (deploy\host\set-dispatch-token.ps1); the site's schedule will pick this up"
+        return
+    }
+    try {
+        $secure = (Get-Content -LiteralPath $DispatchToken -Raw).Trim() | ConvertTo-SecureString
+        $token = (New-Object System.Net.NetworkCredential("", $secure)).Password
+        $headers = @{ Authorization = "Bearer $token"; Accept = "application/vnd.github+json"; "User-Agent" = "edison-site-publish" }
+        Invoke-RestMethod -Method Post -Uri "$GitHubApi/repos/$SiteRepo/dispatches" -Headers $headers -TimeoutSec 30 `
+            -ContentType "application/json" -Body '{"event_type":"archive-published"}' | Out-Null
+        Write-Log "asked the site to rebuild"
+    } catch {
+        Write-Log "WARNING: could not ask the site to rebuild, so its schedule will pick this up: $($_.Exception.Message)"
+    }
 }
 
 # publish's code for "written, but some documents or PDFs left out", which must not hold back everything else.
@@ -57,6 +89,7 @@ try {
     $upload = Join-Path $Archive "builder\upload.py"
     $mirror = Join-Path $Archive "builder\mirror_scans.py"
     Invoke-Step "reconciling cached scans before upload" $archivePython @($mirror, "--dataset", $Dataset, "--prune-only")
+    $revisionBefore = Get-DatasetRevision
     # Publish records independently if embedding fails so withdrawals never wait for the model.
     $uploadModel = "arctic-embed-s"
     $recordsUploaded = $false
@@ -82,6 +115,7 @@ try {
         if (-not $recordsUploaded -or $uploadModel -ne "none") {
             Invoke-Step "uploading" $archivePython (@($upload, "--dataset", $Dataset, "--embedding-model", $uploadModel) + $preserveMissing)
         }
+        Request-SiteRebuild $revisionBefore (Get-DatasetRevision)
     } finally {
         # Rebuild missing cache files even when the upload was refused because too many scans would be removed.
         try {

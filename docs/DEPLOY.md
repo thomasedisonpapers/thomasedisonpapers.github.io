@@ -107,9 +107,15 @@ The host keeps the site in step with the review platform, with no change to the 
       Other models, such as Qwen3 from Amarel, stay on `main` when their document and passage references still match the
       catalogue. Incompatible model files are removed in the same commit as the catalogue update.
 
+   5. when the upload moved the dataset to a new revision, the script asks GitHub to rebuild the site
+      (a `repository_dispatch` of type `archive-published`). This needs the token saved by `set-dispatch-token.ps1`
+      (step 4 of the setup below). Without it, or when GitHub can't be reached, the run carries on and logs it.
+
    A run with nothing new uploads nothing. Logs are in `%USERPROFILE%\edison-site\logs`.
-2. **The deploy workflow** checks every 15 minutes whether the dataset's revision differs from the one the site serves,
-   and rebuilds only then. An edit, an acceptance or an export therefore reaches the site within about half an hour.
+2. **The deploy workflow** rebuilds when the host asks it to, and also checks every 15 minutes whether the dataset's
+   revision differs from the one the site serves. Either way it rebuilds only when the revision changed. GitHub runs that
+   schedule only a few times a day in practice, so the host's request is what brings an edit, an acceptance or an
+   export to the site within about half an hour.
 3. **The publisher's code** runs from `%USERPROFILE%\edison-publisher`, a git worktree of edison-pipeline on the
    `publisher` branch, so the review server's own checkout never changes.
    - To update it, deliver a bundle (`git bundle create X.bundle <old>..main`), then on the host:
@@ -118,7 +124,11 @@ The host keeps the site in step with the review platform, with no change to the 
    1. clone this repository to `%USERPROFILE%\edison-archive`;
    2. create its `.venv` and run `pip install -r requirements.txt -r requirements-embed.txt`;
    3. sign in with `.venv\Scripts\hf auth login`, using a fine-grained token that can write only to the dataset;
-   4. run `deploy\host\install-publish-task.ps1`.
+   4. create a fine-grained GitHub token, with access to this repository only and **Contents: Read and write**
+      (needed to send a `repository_dispatch`). Then run `deploy\host\set-dispatch-token.ps1` and paste it. The script
+      checks the token with GitHub and saves it encrypted for your Windows account
+      (`%USERPROFILE%\edison-site\github-dispatch.token`). Repeat this when the token expires; `-Remove` deletes it;
+   5. run `deploy\host\install-publish-task.ps1`.
 5. **To pause it:** `Disable-ScheduledTask EdisonSitePublish`.
 6. **GitHub turns scheduled workflows off** in a public repository after 60 days without a commit. If that happens,
    re-enable it on the Actions tab.

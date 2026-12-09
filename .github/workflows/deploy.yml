@@ -43,7 +43,8 @@ jobs:
           HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
           PAGES_URL: ${{ steps.pages.outputs.base_url }}
         run: |
-          if [ "$EVENT" != "schedule" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # Code changes always rebuild; the host's and the harvester's requests rebuild only when the dataset moved.
+          case "$EVENT" in push|workflow_dispatch) echo "changed=true" >> "$GITHUB_OUTPUT"; exit 0 ;; esac
           live=$(curl --silent --show-error --fail --location --retry 2 --max-time 30 \
             --header 'Cache-Control: no-cache' "${PAGES_URL%/}/sources.json" |
             python3 -c 'import json, sys; print(json.load(sys.stdin)["dataset"][0])' || true)
