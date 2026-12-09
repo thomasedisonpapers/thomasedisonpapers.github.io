@@ -171,17 +171,14 @@ def remove_unpublished(dataset: Path, openings: list[tuple[str, int, str]]) -> i
     return removed
 
 
-def _is_jpeg(path: Path) -> bool:
-    with path.open("rb") as file:
-        return file.read(2) == b"\xff\xd8"
-
-
 def _reconcile(dataset: Path, openings: list[tuple[str, int, str]], now) -> tuple[dict, list[tuple[str, int, str]], int]:
     """Drops obsolete cache files locally and lists scans still needed from their current sources."""
     state_path = dataset / STATE
     try:
         state = json.loads(state_path.read_text("utf-8")) if state_path.exists() else {}
     except ValueError:
+        state = {}
+    if not isinstance(state, dict):
         state = {}
     removed = remove_unpublished(dataset, openings)
     todo = []
@@ -195,10 +192,6 @@ def _reconcile(dataset: Path, openings: list[tuple[str, int, str]], now) -> tupl
             if previous.get("sha256") and whole:
                 current[key] = previous
                 continue
-        elif not previous and whole and _is_jpeg(paths["full"]):
-            # A scan already on disk is kept when the record of it was lost, rather than deleted and fetched again.
-            current[key] = {"source": source, "sha256": hashlib.sha256(paths["full"].read_bytes()).hexdigest()}
-            continue
         # An old scan must stop being served even when the new source cannot be fetched this run.
         for path in paths.values():
             if path.is_file():

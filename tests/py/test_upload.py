@@ -352,6 +352,19 @@ def test_an_upload_removes_a_retained_model_with_a_dead_passage_row(tmp_path):
     assert not any(path.startswith(prefix) for path in hub.files)
 
 
+def test_a_records_only_retry_keeps_a_valid_index_with_unreferenced_parts(tmp_path):
+    dataset = _dataset(tmp_path / "data")
+    _embeddings(dataset)
+    hub = FakeHub(cache=tmp_path / "cache")
+    upload.upload(dataset, "org/repo", hub)
+    prefix = "embeddings/arctic-embed-s/"
+    hub.files[prefix + "parts/part-00001.keys"] = b"staged"
+    active = {name: content for name, content in hub.files.items() if name.startswith(prefix)}
+
+    upload.upload(dataset, "org/repo", hub, embedding_model="none")
+    assert {name: content for name, content in hub.files.items() if name.startswith(prefix)} == active
+
+
 def test_an_upload_with_a_models_embeddings_removes_that_models_stale_parts(tmp_path):
     dataset = _dataset(tmp_path)
     _embeddings(dataset)
@@ -416,6 +429,127 @@ def test_a_large_upload_preuploads_files_in_batches(tmp_path):
     hub = FakeHub()
     upload.upload(dataset, "org/repo", hub)
     assert max(map(len, hub.preuploads)) <= upload.BATCH
+
+
+def _split_upload(tmp_path, monkeypatch, limit=4, remote=None):
+    """Uploads three documents (fifteen files and a manifest) with commits capped at `limit` files."""
+    monkeypatch.setattr(upload, "COMMIT_FILES", limit)
+    dataset = _dataset(tmp_path, documents=("E2002AAA", "E2002AAB", "E2002AAC"))
+    hub = FakeHub(files=remote)
+    upload.upload(dataset, "org/repo", hub)
+    return dataset, hub
+
+
+def _commit_of(hub, path):
+    return next(n for n, (_, paths) in enumerate(hub.commits) if path in paths)
+
+
+def test_a_release_over_the_commit_limit_is_sent_in_parts_instead_of_being_refused_with_413(tmp_path, monkeypatch):
+    # Regression: the publish of 2026-12-09 failed every upload with "413 Payload Too Large" from one oversized commit.
+    _, hub = _split_upload(tmp_path, monkeypatch)
+    assert len(hub.commits) > 1 and max(len(paths) for _, paths in hub.commits) <= 4
+
+
+def test_a_release_sent_in_parts_lands_every_file(tmp_path, monkeypatch):
+    dataset, hub = _split_upload(tmp_path, monkeypatch)
+    assert set(hub.files) == set(upload.local_files(dataset))
+
+
+def test_the_manifest_lands_only_after_every_file_it_names(tmp_path, monkeypatch):
+    dataset, hub = _split_upload(tmp_path, monkeypatch)
+    manifest = _commit_of(hub, "local/manifest.json")
+    assert all(_commit_of(hub, path) < manifest for path in upload.local_files(dataset) if path != "local/manifest.json")
+
+
+def test_a_record_lands_no_earlier_than_its_pages(tmp_path, monkeypatch):
+    dataset, hub = _split_upload(tmp_path, monkeypatch)
+    records = [path for path in upload.local_files(dataset) if path.endswith("record.json")]
+    pages = [path for path in upload.local_files(dataset) if path.endswith(".jpg")]
+    assert max(_commit_of(hub, path) for path in pages) <= min(_commit_of(hub, path) for path in records)
+
+
+def test_files_the_new_manifest_drops_are_removed_no_earlier_than_the_manifest(tmp_path, monkeypatch):
+    _, hub = _split_upload(tmp_path, monkeypatch, remote={"local/E2002OLD/record.json": b"{}"})
+    assert _commit_of(hub, "local/E2002OLD/record.json") >= _commit_of(hub, "local/manifest.json")
+
+
+def test_an_upload_interrupted_between_parts_sends_only_the_rest_next_time(tmp_path, monkeypatch):
+    monkeypatch.setattr(upload, "COMMIT_FILES", 4)
+    dataset = _dataset(tmp_path, documents=("E2002AAA", "E2002AAB", "E2002AAC"))
+    hub = FakeHub()
+    create_commit = hub.create_commit
+
+    def fail_on_the_second_part(*args, **kwargs):
+        if hub.commits:
+            raise upload.UploadError("connection lost")
+        return create_commit(*args, **kwargs)
+
+    monkeypatch.setattr(hub, "create_commit", fail_on_the_second_part)
+    with pytest.raises(upload.UploadError):
+        upload.upload(dataset, "org/repo", hub)
+    first = set(hub.commits[0][1])
+    monkeypatch.setattr(hub, "create_commit", create_commit)
+    upload.upload(dataset, "org/repo", hub)
+    assert first.isdisjoint(path for _, paths in hub.commits[1:] for path in paths)
+
+
+def test_a_split_upload_switches_embedding_references_with_the_manifest():
+    prefix = "embeddings/arctic-embed-s/"
+    manifest, documents, related = (prefix + name for name in ("manifest.json", "documents.jsonl", "related.json"))
+    new_part = [prefix + f"parts/part-00001.{ext}" for ext in ("keys", "npy")]
+    commits = upload.commit_plan(new_part + [documents, related], [manifest], [], 3, existing={documents, related, manifest})
+    assert commits == [(sorted(new_part), []), ([documents, related, manifest], [])]
+
+
+def test_a_split_upload_does_not_overwrite_a_published_record_before_its_manifest():
+    record = "local/E2002AAA/record.json"
+    asset = "local/E2002AAA/view/0001.jpg"
+    manifest = "local/manifest.json"
+    commits = upload.commit_plan([record, asset, "local/E2002AAA/full/0002.jpg"], [manifest], [], 3, existing={record, asset})
+    assert commits[-1] == ([record, asset, manifest], [])
+
+
+def _incomplete_upload(tmp_path, listed, staged_file=None):
+    """Publishes four documents, then a release whose publisher left `listed` out, withdrew AAC and no longer has AAE."""
+    old = _dataset(tmp_path / "old", documents=("E2002AAA", "E2002AAB", "E2002AAC", "E2002AAE"))
+    hub = FakeHub(cache=tmp_path / "cache")
+    upload.upload(old, "org/repo", hub)
+    if staged_file:
+        hub.files[staged_file] = JPEG
+    partial = _dataset(tmp_path / "partial", documents=("E2002AAA", "E2002AAD"), withdrawn=("E2002AAC",))
+    (partial / upload.LEFT_OUT).write_text(json.dumps(listed), "utf-8")
+    upload.upload(partial, "org/repo", hub, preserve_missing_documents=True)
+    return set(json.loads(hub.files["local/manifest.json"])["folders"]["new/E2002"]["documents"])
+
+
+def test_an_incomplete_export_keeps_the_documents_it_left_out_but_honors_withdrawals(tmp_path):
+    assert _incomplete_upload(tmp_path, ["E2002AAB", "E2002AAC"]) == {"E2002AAA", "E2002AAB", "E2002AAD"}
+
+
+def test_a_document_deleted_in_review_comes_off_the_site_even_when_an_export_is_incomplete(tmp_path):
+    # Regression: retaining every missing document would have kept E2073ACJ-ACM and E2080AAV public after their deletion.
+    assert "E2002AAE" not in _incomplete_upload(tmp_path, ["E2002AAB"])
+
+
+def test_a_staged_scan_does_not_prevent_retaining_the_published_document(tmp_path):
+    assert "E2002AAB" in _incomplete_upload(tmp_path, ["E2002AAB"], "local/E2002AAB/full/0002.jpg")
+
+
+@pytest.mark.parametrize("sidecar", [None, "[", '{"omitted": []}', '["E2002AAB", "../other"]'])
+def test_an_incomplete_export_with_an_unusable_omitted_document_list_is_refused(tmp_path, sidecar):
+    old = _dataset(tmp_path / "old", documents=("E2002AAA", "E2002AAB"))
+    hub = FakeHub(cache=tmp_path / "cache")
+    upload.upload(old, "org/repo", hub)
+    partial = _dataset(tmp_path / "partial")
+    if sidecar is not None:
+        (partial / upload.LEFT_OUT).write_text(sidecar, "utf-8")
+
+    with pytest.raises(upload.UploadError, match="omitted-document list"):
+        upload.upload(partial, "org/repo", hub, preserve_missing_documents=True)
+
+
+def test_an_empty_omitted_document_list_allows_a_pdf_only_export_failure(tmp_path):
+    assert _incomplete_upload(tmp_path, []) == {"E2002AAA", "E2002AAD"}
 
 
 def _volume_hash(volume):

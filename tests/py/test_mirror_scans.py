@@ -171,13 +171,13 @@ def test_a_pause_of_at_least_a_second_separates_requests(tmp_path):
     assert pauses and min(pauses) >= 1.0
 
 
-def test_scans_already_on_disk_are_kept_when_the_mirrors_record_is_lost(tmp_path):
+def test_scans_are_fetched_again_when_their_source_record_is_lost(tmp_path):
     dataset = _dataset(tmp_path)
     mirror_scans.mirror(dataset, _fetcher(FakeSession()))
     (dataset / mirror_scans.STATE).unlink()
     session = FakeSession()
     mirror_scans.mirror(dataset, _fetcher(session))
-    assert session.asked == []
+    assert len(session.asked) == 4
 
 
 def test_a_scan_edisondigital_would_not_give_is_not_asked_for_again_the_same_day(tmp_path):

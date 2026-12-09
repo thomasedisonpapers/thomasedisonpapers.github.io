@@ -71,7 +71,8 @@ The harvester manages `edisondigital/` separately.
       - embeddings of an unpublished document;
    2. refuses a first upload to a repository that is already public, so first content always lands private;
    3. pre-uploads changed large files in batches of up to 100;
-   4. publishes changed files, manifests, and removals together in one commit on `main`;
+   4. publishes in one commit when it fits. Larger releases stage new files, switch existing records and manifests together,
+      then remove unused files. If the switch itself exceeds the commit cap, the uploader stops before publishing any part;
    5. verifies the resulting commit against the local files under `local/` and `embeddings/`.
 
    Rerun an interrupted upload or one refused because `main` changed during the upload. The uploader compares against
@@ -101,7 +102,8 @@ The host keeps the site in step with the review platform, with no change to the 
         no PyTorch, and its vectors match Amarel's PyTorch ones to a cosine of 0.9999;
       - `collect` folds them into the store, and `related` recomputes each document's related documents.
 
-   4. `upload.py` sends whatever changed after local scan-cache reconciliation. The host uploads Arctic and falls back to records alone if embedding fails.
+   4. `upload.py` sends whatever changed after local scan-cache reconciliation. After an incomplete export it keeps the public copy of
+      the documents the publisher listed as left out, and of no others, while honoring explicit withdrawals. The host uploads Arctic and falls back to records alone if embedding fails.
       Other models, such as Qwen3 from Amarel, stay on `main` when their document and passage references still match the
       catalogue. Incompatible model files are removed in the same commit as the catalogue update.
 

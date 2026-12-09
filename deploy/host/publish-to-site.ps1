@@ -46,6 +46,8 @@ try {
     Invoke-Step "publishing" $python @("-m", "edison_pipeline.cli", "publish", "--db", "data/extraction.db",
         "--bucket-uri", "file://./data/bucket", "--out", $Dataset, "--folders", $Folders,
         "--exports", "data/exports/new", "--site-url", $SiteUrl) @($PublishIncomplete)
+    $preserveMissing = @()
+    if ($LASTEXITCODE -eq $PublishIncomplete) { $preserveMissing = @("--preserve-missing-documents") }
     Invoke-Step "publishing account books and notebooks" $python @("-m", "edison_pipeline.cli", "publish-volumes", "--db", "data/extraction.db",
         "--bucket-uri", "file://./data/bucket", "--out", $Dataset)
     $env:PYTHONPATH = $null
@@ -64,8 +66,8 @@ try {
         $todo = Join-Path $store "arctic-embed-s\todo"
         if (Test-Path -LiteralPath (Join-Path $todo "chunk-00001.jsonl") -PathType Leaf) {
             # A large backfill can outlast the publish interval, so make the records visible before encoding.
-            Invoke-Step "uploading records before embedding backfill" $archivePython @($upload, "--dataset", $Dataset,
-                "--embedding-model", "none")
+            Invoke-Step "uploading records before embedding backfill" $archivePython (@($upload, "--dataset", $Dataset,
+                "--embedding-model", "none") + $preserveMissing)
             $recordsUploaded = $true
         }
         Invoke-Step "encoding new passages" $archivePython @($embed, "encode", "--store", $store, "--model", "arctic-embed-s",
@@ -76,15 +78,18 @@ try {
         Write-Log "embedding skipped this run: $_"
         $uploadModel = "none"
     }
-    if (-not $recordsUploaded -or $uploadModel -ne "none") {
-        Invoke-Step "uploading" $archivePython @($upload, "--dataset", $Dataset, "--embedding-model", $uploadModel)
-    }
-    # After the upload, so a slow or failing edisondigital never holds up approvals or withdrawals; new scans go up next run.
     try {
-        Invoke-Step "mirroring account-book scans" $archivePython @($mirror, "--dataset", $Dataset,
-            "--contact", "$SiteUrl/about.html", "--minutes", "8")
-    } catch {
-        Write-Log "mirroring skipped this run: $_"
+        if (-not $recordsUploaded -or $uploadModel -ne "none") {
+            Invoke-Step "uploading" $archivePython (@($upload, "--dataset", $Dataset, "--embedding-model", $uploadModel) + $preserveMissing)
+        }
+    } finally {
+        # Rebuild missing cache files even when the upload was refused because too many scans would be removed.
+        try {
+            Invoke-Step "mirroring account-book scans" $archivePython @($mirror, "--dataset", $Dataset,
+                "--contact", "$SiteUrl/about.html", "--minutes", "8")
+        } catch {
+            Write-Log "mirroring skipped this run: $_"
+        }
     }
     Write-Log "done"
 } catch {

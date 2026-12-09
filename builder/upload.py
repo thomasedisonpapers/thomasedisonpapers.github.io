@@ -1,4 +1,4 @@
-"""Validates the published dataset, uploads one atomic revision, then verifies it file by file.
+"""Validates the published dataset, uploads it with the manifests switching over in one commit, then verifies it file by file.
 
 Only `local/` and `volumes/` (from the publisher), `scans/` (mirrored account-book scans) and `embeddings/` are managed here; `edisondigital/` belongs to the harvester and is never touched.
 The token comes from the HF_TOKEN environment variable or the machine's Hugging Face login, and is never printed or passed on the command line.
@@ -70,6 +70,13 @@ SCAN_REMOVAL_LIMIT = 1000
 POINTER = re.compile(r"^((?:local|volumes)/manifest\.json|embeddings/[a-z0-9.-]+/manifest\.json)$")
 # Bound the number of files in each pre-upload request.
 BATCH = 100
+# Hugging Face refuses a commit naming too many files (HTTP 413), so a larger release is sent in parts.
+COMMIT_FILES = 5000
+# Files that name other files go after the files they name, so a build between parts never reads a record without its pages.
+REFERENCING = re.compile(r"(?:^|/)(?:record\.json|volume\.json|documents\.jsonl|related\.json)$")
+# Where the publisher lists the documents it left out, so only their public copies are kept.
+LEFT_OUT = ".publish-state/local-left-out.json"
+EMBEDDING_REFERENCES = re.compile(r"^embeddings/[^/]+/(?:documents\.jsonl|related\.json)$")
 
 
 class UploadError(Exception):
@@ -165,6 +172,13 @@ def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def record_file(name: str) -> str | None:
+    path = Path(name)
+    if not path.parts or "\\" in name or ":" in name or ".." in path.parts or path.is_absolute():
+        return None
+    return path.as_posix()
+
+
 def check(dataset: Path, *, embedding_model: str | None = None) -> list[str]:
     """Everything that stops an upload: fields outside the allowlist, test folders, withdrawn or stray files, image metadata, unpublished embeddings."""
     try:
@@ -238,10 +252,11 @@ def _check(dataset: Path, embedding_model: str | None) -> list[str]:
             if page.get("sha256") and page.get("full") and not page["full"].startswith("http"):
                 full_checksums[f"local/{document_id}/{Path(page['full']).as_posix()}"] = page["sha256"]
         for name in named:
-            if "\\" in name or ":" in name or ".." in Path(name).parts or Path(name).is_absolute():
+            relative = record_file(name)
+            if relative is None:
                 problems.append(f"{document_id} points outside its folder: {name!r}")
             else:
-                allowed.add(f"local/{document_id}/{Path(name).as_posix()}")
+                allowed.add(f"local/{document_id}/{relative}")
     openings = check_volumes(dataset, problems, allowed)
     files = local_files(dataset, embedding_model=embedding_model)
     root = dataset.resolve()
@@ -514,7 +529,8 @@ def _remote_model_is_current(api, repo: str, revision: str, prefix: str, names: 
     def fetch(name: str) -> Path:
         return Path(api.hf_hub_download(repo, prefix + name, repo_type="dataset", revision=revision))
 
-    if names == {"related.json"}:
+    parts = {name for name in names if re.fullmatch(r"parts/part-\d{5}\.(?:keys|npy)", name)}
+    if names - parts == {"related.json"}:
         return _valid_related(read_json(fetch("related.json")), published)
     if not {"manifest.json", "documents.jsonl"}.issubset(names):
         return False
@@ -553,21 +569,108 @@ def _remote_model_is_current(api, repo: str, revision: str, prefix: str, names: 
         if not _valid_related(read_json(fetch("related.json")), documents):
             return False
         expected.add("related.json")
-    return not remaining and names == expected
+    # Interrupted multipart uploads can leave vector files the active manifest never names.
+    return not remaining and names - expected <= parts
 
 
-def upload(dataset: Path, repo: str, api, *, dry_run: bool = False, embedding_model: str | None = None) -> dict:
+def commit_plan(changed: list[str], pointers: list[str], stale: list[str], limit: int = COMMIT_FILES, *, existing=()) -> list[tuple[list[str], list[str]]]:
+    """Stages new files, switches existing records and index references together, then removes unreachable files."""
+    if len(changed) + len(pointers) + len(stale) <= limit:
+        return [(changed + pointers, stale)]
+    changed_volumes = {p.split("/")[1] for p in changed if p.startswith("volumes/") and p.endswith("/volume.json") and p in existing}
+    switch = [p for p in changed if p in existing or EMBEDDING_REFERENCES.fullmatch(p)
+              or (p.startswith("scans/") and p.split("/")[1] in changed_volumes)] + pointers
+    remove_now = [p for p in stale if POINTER.fullmatch(p) or EMBEDDING_REFERENCES.fullmatch(p) or p.startswith("scans/")]
+    if len(switch) + len(remove_now) > limit:
+        raise UploadError("too many changes to switch the published records and their indexes in one commit")
+    ordered = sorted(set(changed) - set(switch), key=lambda path: (bool(REFERENCING.search(path)), path))
+    later = sorted(set(stale) - set(remove_now))
+    commits = [(ordered[start:start + limit], []) for start in range(0, len(ordered), limit)]
+    room = limit - len(switch) - len(remove_now)
+    commits.append((switch, remove_now + later[:room]))
+    commits += [([], later[start:start + limit]) for start in range(room, len(later), limit)]
+    return [(adds, removes) for adds, removes in commits if adds or removes]
+
+
+def left_out(dataset: Path) -> set[str]:
+    """The documents the publisher could not export this run, as it listed them beside its other bookkeeping."""
+    path = dataset / LEFT_OUT
+    try:
+        listed = read_json(path)
+    except (OSError, ValueError) as exc:
+        raise UploadError(f"could not read the incomplete export's omitted-document list at {path}") from exc
+    if not isinstance(listed, list) or not all(safe_id(document_id) for document_id in listed):
+        raise UploadError(f"invalid omitted-document list at {path}")
+    return set(listed)
+
+
+def _retain_previous_documents(dataset: Path, api, repo: str, revision: str, remote: dict, keep: set[str]) -> None:
+    """Restore to a private snapshot the public copy of documents the publisher left out, and of no others."""
+    name = "local/manifest.json"
+    if name not in remote or not keep:
+        return
+    path = dataset / name
+    current = read_json(path)
+    previous = read_json(Path(api.hf_hub_download(repo, name, repo_type="dataset", revision=revision)))
+    folders = current["folders"]
+    covered = set(current.get("withdrawn", [])) | {doc for folder in folders.values() for doc in folder.get("documents", {})}
+    def download(rel: str) -> Path:
+        if rel not in remote:
+            raise UploadError(f"the previous release is missing {rel}")
+        return Path(api.hf_hub_download(repo, rel, repo_type="dataset", revision=revision))
+
+    retained = 0
+    for key, folder in previous.get("folders", {}).items():
+        for doc, entry in folder.get("documents", {}).items():
+            # A document deleted or renumbered in review is missing too, and must still come off the site.
+            if doc in covered or doc not in keep:
+                continue
+            if not safe_id(doc):
+                raise UploadError(f"invalid document ID in the previous manifest: {doc!r}")
+            documents = folders.setdefault(key, {**folder, "documents": {}}).setdefault("documents", {})
+            documents[doc] = entry
+            prefix = f"local/{doc}/"
+            record_source = download(prefix + "record.json")
+            problems = []
+            record = checked_fields(read_json(record_source), RECORD_FIELDS, doc, problems)
+            assets = [record["pdf"]] if record.get("pdf") else []
+            for page in record.get("pages", []):
+                page = checked_fields(page, PAGE_FIELDS, f"{doc} page", problems)
+                assets.extend(page[size] for size in ("thumb", "view", "full") if page.get(size) and not page[size].startswith("http"))
+            if problems:
+                raise UploadError(f"could not safely retain {doc}: {'; '.join(problems[:5])}")
+            copies = {"record.json": record_source}
+            for asset in dict.fromkeys(assets):
+                relative = record_file(asset)
+                if relative is None:
+                    raise UploadError(f"invalid published path for {doc}: {asset!r}")
+                copies[relative] = download(prefix + relative)
+            for relative, source in copies.items():
+                target = dataset / (prefix + relative)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+            covered.add(doc)
+            retained += 1
+    if retained:
+        path.write_text(json.dumps(current, ensure_ascii=False), encoding="utf-8")
+        logger.warning("retained %d previously published documents after an incomplete export", retained)
+
+
+def upload(dataset: Path, repo: str, api, *, dry_run: bool = False, embedding_model: str | None = None,
+           preserve_missing_documents: bool = False) -> dict:
     """Publishes from a private temporary copy so edits cannot bypass validation."""
-    if dry_run:
+    if dry_run and not preserve_missing_documents:
         return _upload(dataset, repo, api, dry_run=True, embedding_model=embedding_model)
+    # Read before the snapshot, which leaves the publisher's bookkeeping behind.
+    keep = left_out(dataset) if preserve_missing_documents else set()
     with TemporaryDirectory(prefix="edison-upload-") as directory:
         snapshot = Path(directory)
         _snapshot(dataset, snapshot, embedding_model)
-        return _upload(snapshot, repo, api, dry_run=False, embedding_model=embedding_model)
+        return _upload(snapshot, repo, api, dry_run=dry_run, embedding_model=embedding_model, keep=keep)
 
 
-def _upload(dataset: Path, repo: str, api, *, dry_run: bool, embedding_model: str | None) -> dict:
-    """Pre-uploads large files, then commits the entire validated update to main and verifies that revision."""
+def _upload(dataset: Path, repo: str, api, *, dry_run: bool, embedding_model: str | None, keep: set[str] = frozenset()) -> dict:
+    """Pre-uploads large files, commits the validated update to main in as few commits as Hugging Face accepts, and verifies the result."""
     from huggingface_hub import CommitOperationAdd, CommitOperationDelete
 
     problems = check(dataset, embedding_model=embedding_model)
@@ -579,6 +682,11 @@ def _upload(dataset: Path, repo: str, api, *, dry_run: bool, embedding_model: st
     remote = remote_files(api, repo, info.sha)
     if "local/manifest.json" not in remote and not info.private:
         raise UploadError(f"{repo} is public and has never been uploaded to; the first upload must go to a private repository")
+    if keep:
+        _retain_previous_documents(dataset, api, repo, info.sha, remote, keep)
+        problems = check(dataset, embedding_model=embedding_model)
+        if problems:
+            raise UploadError(f"could not safely retain the previous documents: {'; '.join(problems[:5])}")
     files = local_files(dataset, embedding_model=embedding_model)
     changed = [p for p in files if not POINTER.match(p) and not (p in remote and _same(files[p], remote[p]))]
     pointers = [p for p in files if POINTER.match(p) and not (p in remote and _same(files[p], remote[p]))]
@@ -600,20 +708,25 @@ def _upload(dataset: Path, repo: str, api, *, dry_run: bool, embedding_model: st
     held = set(pointers) if timestamp_only else set()
     if timestamp_only:
         pointers = []
-    plan = {"upload": len(changed), "manifests": len(pointers), "remove": len(stale), "files": len(files)}
+    commits = commit_plan(changed, pointers, stale, COMMIT_FILES, existing=remote) if changed or pointers or stale else []
+    plan = {"upload": len(changed), "manifests": len(pointers), "remove": len(stale), "files": len(files), "commits": len(commits)}
     logger.info("plan: %s", plan)
     if dry_run:
         return plan
     landed = remote
-    if changed or pointers or stale:
-        additions = [CommitOperationAdd(p, str(files[p])) for p in changed + pointers]
+    parent = info.sha
+    for n, (adds, removes) in enumerate(commits, 1):
+        additions = [CommitOperationAdd(p, str(files[p])) for p in adds]
         for start in range(0, len(additions), BATCH):
             api.preupload_lfs_files(repo, additions[start:start + BATCH], repo_type="dataset", revision="main")
-        operations = additions + [CommitOperationDelete(p) for p in stale]
+        operations = additions + [CommitOperationDelete(p) for p in removes]
+        message = "Publish archive dataset" if len(commits) == 1 else f"Publish archive dataset (part {n} of {len(commits)})"
         # A concurrent upload or harvest must not replace the revision used to compute this update.
-        commit = api.create_commit(repo, operations, repo_type="dataset", revision="main", parent_commit=info.sha,
-                                   commit_message="Publish archive dataset")
-        landed = remote_files(api, repo, commit.oid)
+        parent = api.create_commit(repo, operations, repo_type="dataset", revision="main", parent_commit=parent,
+                                   commit_message=message).oid
+        logger.info("committed %s", message)
+    if commits:
+        landed = remote_files(api, repo, parent)
     wrong = [p for p in files if p not in held
              and (p not in landed or not _same(files[p], landed[p]))]
     extra = [p for p in landed if p.startswith(managed) and p not in files]
@@ -631,6 +744,7 @@ def main(argv=None) -> int:
     parser.add_argument("--repo", default=os.environ.get("HF_DATASET_REPO", "thomasedisonpapers/edison-papers"))
     parser.add_argument("--check-only", action="store_true", help="Run the boundary check and stop")
     parser.add_argument("--dry-run", action="store_true", help="Show what would be sent, removed and kept, without changing anything")
+    parser.add_argument("--preserve-missing-documents", action="store_true", help="Keep the public copy of the documents the publisher listed as left out")
     parser.add_argument("--embedding-model", choices=("arctic-embed-s", "qwen3-embedding-0.6b", "none"),
                         help="Publish this local model only, or use 'none' to publish records independently")
     args = parser.parse_args(argv)
@@ -644,7 +758,8 @@ def main(argv=None) -> int:
     from huggingface_hub import HfApi
     try:
         print(json.dumps(upload(args.dataset, args.repo, HfApi(token=os.environ.get("HF_TOKEN") or None),
-                                dry_run=args.dry_run, embedding_model=args.embedding_model)))
+                                dry_run=args.dry_run, embedding_model=args.embedding_model,
+                                preserve_missing_documents=args.preserve_missing_documents)))
     except UploadError as error:
         logger.error("refused: %s", error)
         return 1
