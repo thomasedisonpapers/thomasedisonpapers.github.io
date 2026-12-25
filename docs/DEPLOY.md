@@ -59,8 +59,8 @@ The harvester manages `edisondigital/` separately.
    - `python builder/mirror_scans.py --dataset out/dataset --prune-only` removes withdrawn and superseded scan files locally before a manual upload;
    - `python builder/upload.py --dataset out/dataset --check-only` runs the public-boundary check alone, offline;
    - `python builder/upload.py --dataset out/dataset --dry-run` shows how many files would be sent, replaced and removed.
-3. **Upload:** `python builder/upload.py --dataset out/dataset`. The uploader validates and sends a temporary copy of
-   the release. Allow temporary disk space for the dataset and let the local export finish before starting. Each run:
+3. **Upload:** `python builder/upload.py --dataset out/dataset`. The uploader validates and sends a temporary snapshot of
+   the release. Scans, PDFs and vectors are hard-linked rather than copied, and it refuses to start if less than 2 GB would stay free; let the local export finish before starting. Each run:
    1. refuses to start if anything breaks the boundary:
       - a field outside the allowlist;
       - a test folder;

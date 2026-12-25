@@ -76,6 +76,10 @@ COMMIT_FILES = 5000
 REFERENCING = re.compile(r"(?:^|/)(?:record\.json|volume\.json|documents\.jsonl|related\.json)$")
 # Where the publisher lists the documents it left out, so only their public copies are kept.
 LEFT_OUT = ".publish-state/local-left-out.json"
+# Nearly all of the dataset's size; every program that writes these swaps in a new file, so a link keeps the old bytes.
+LINKED = (".jpg", ".pdf", ".npy")
+# Left free for the review platform, which shares the host's disk and must always be able to save.
+FREE_SPACE = 2 * 1024 ** 3
 EMBEDDING_REFERENCES = re.compile(r"^embeddings/[^/]+/(?:documents\.jsonl|related\.json)$")
 
 
@@ -105,7 +109,7 @@ def local_files(dataset: Path, *, embedding_model: str | None = None) -> dict[st
 
 
 def _snapshot(dataset: Path, destination: Path, embedding_model: str | None) -> None:
-    """Copies the release inputs and detects changes while the copy is being made."""
+    """Freezes the release inputs, linking large files and copying the rest, and detects changes while doing so."""
     root = dataset.resolve()
 
     def inventory():
@@ -115,14 +119,31 @@ def _snapshot(dataset: Path, destination: Path, embedding_model: str | None) -> 
             if path.is_symlink() or not path.resolve().is_relative_to(root):
                 raise UploadError(f"{name} must be a file inside the dataset")
             stat = path.stat()
-            signatures[name] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            # Making a link changes a file's ctime on Linux and macOS.
+            ctime = None if name.endswith(LINKED) else stat.st_ctime_ns
+            signatures[name] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, ctime)
         return paths, signatures
 
     try:
         paths, before = inventory()
+        copies = {}
         for name, path in paths.items():
             target = destination / name
             target.parent.mkdir(parents=True, exist_ok=True)
+            if name.endswith(LINKED):
+                try:
+                    os.link(path, target)
+                    continue
+                except OSError:
+                    # Some drives have no hard links; the space check below covers the copy made instead.
+                    pass
+            copies[path] = target
+        needed = sum(path.stat().st_size for path in copies)
+        free = shutil.disk_usage(destination).free
+        if free - needed < FREE_SPACE:
+            raise UploadError(f"not enough disk space: the upload snapshot needs {needed / 1024 ** 3:.1f} GB and must leave "
+                              f"{FREE_SPACE / 1024 ** 3:.0f} GB free, but only {free / 1024 ** 3:.1f} GB is free")
+        for path, target in copies.items():
             shutil.copyfile(path, target)
         _, after = inventory()
     except OSError as exc:
@@ -648,6 +669,8 @@ def _retain_previous_documents(dataset: Path, api, repo: str, revision: str, rem
             for relative, source in copies.items():
                 target = dataset / (prefix + relative)
                 target.parent.mkdir(parents=True, exist_ok=True)
+                # The snapshot's file may be a link, and writing through it would change the dataset itself.
+                target.unlink(missing_ok=True)
                 shutil.copyfile(source, target)
             covered.add(doc)
             retained += 1
@@ -658,12 +681,13 @@ def _retain_previous_documents(dataset: Path, api, repo: str, revision: str, rem
 
 def upload(dataset: Path, repo: str, api, *, dry_run: bool = False, embedding_model: str | None = None,
            preserve_missing_documents: bool = False) -> dict:
-    """Publishes from a private temporary copy so edits cannot bypass validation."""
+    """Publishes from a private temporary snapshot so edits cannot bypass validation."""
     if dry_run and not preserve_missing_documents:
         return _upload(dataset, repo, api, dry_run=True, embedding_model=embedding_model)
     # Read before the snapshot, which leaves the publisher's bookkeeping behind.
     keep = left_out(dataset) if preserve_missing_documents else set()
-    with TemporaryDirectory(prefix="edison-upload-") as directory:
+    # Beside the dataset, because a hard link cannot cross drives.
+    with TemporaryDirectory(prefix=".edison-upload-", dir=dataset.resolve().parent) as directory:
         snapshot = Path(directory)
         _snapshot(dataset, snapshot, embedding_model)
         return _upload(snapshot, repo, api, dry_run=dry_run, embedding_model=embedding_model, keep=keep)

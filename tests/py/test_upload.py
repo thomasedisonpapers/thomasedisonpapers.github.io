@@ -15,6 +15,12 @@ JPEG_WITH_EXIF = b"\xff\xd8\xff\xe1\x00\x08Exif\x00\x00\xff\xd9"
 KEY = "a" * 20
 
 
+@pytest.fixture(autouse=True)
+def _roomy_disk(monkeypatch):
+    """Keeps the results independent of how full the machine running the tests is."""
+    monkeypatch.setattr(upload.shutil, "disk_usage", lambda path: SimpleNamespace(free=100 * 1024 ** 3))
+
+
 def _record(document_id, **extra):
     return {"schema": 1, "id": document_id, "title": "Letter", "status": "approved", "pdf": f"{document_id}.pdf",
             "pages": [{"n": 1, "width": 3, "height": 4, "thumb": "thumb/0001.jpg", "view": "view/0001.jpg", "full": "full/0001.jpg"}],
@@ -285,6 +291,69 @@ def test_a_dataset_that_changes_while_it_is_being_copied_is_refused(tmp_path, mo
     assert hub.preuploads == []
 
 
+def _during_preupload(monkeypatch, hub, action):
+    preupload = hub.preupload_lfs_files
+
+    def act_first(*args, **kwargs):
+        action()
+        preupload(*args, **kwargs)
+
+    monkeypatch.setattr(hub, "preupload_lfs_files", act_first)
+
+
+def test_a_scan_replaced_after_validation_cannot_change_the_bytes_uploaded(tmp_path, monkeypatch):
+    dataset, hub = _dataset(tmp_path), FakeHub()
+    scan = dataset / "local" / "E2002AAA" / "full" / "0001.jpg"
+
+    def replace():
+        scan.with_suffix(".part").write_bytes(JPEG_WITH_EXIF)
+        scan.with_suffix(".part").replace(scan)
+
+    _during_preupload(monkeypatch, hub, replace)
+    upload.upload(dataset, "org/repo", hub)
+    assert hub.files["local/E2002AAA/full/0001.jpg"] == JPEG
+
+
+def test_scans_and_pdfs_are_not_copied_for_the_upload(tmp_path, monkeypatch):
+    # Regression: each hourly upload copied the whole 35 GB dataset and left the host 1.1 GB free.
+    copied, copyfile = [], upload.shutil.copyfile
+    monkeypatch.setattr(upload.shutil, "copyfile", lambda source, target: (copied.append(source.name), copyfile(source, target)))
+    upload.upload(_dataset(tmp_path), "org/repo", FakeHub())
+    assert sorted(copied) == ["manifest.json", "record.json"]
+
+
+def _no_links(*args, **kwargs):
+    raise OSError("this drive has no hard links")
+
+
+def test_a_drive_without_hard_links_still_uploads_every_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(upload.os, "link", _no_links)
+    dataset, hub = _dataset(tmp_path), FakeHub()
+    upload.upload(dataset, "org/repo", hub)
+    assert set(hub.files) == set(upload.local_files(dataset))
+
+
+def _upload_with_free_space(tmp_path, monkeypatch, free):
+    monkeypatch.setattr(upload.shutil, "disk_usage", lambda path: SimpleNamespace(free=free))
+    with pytest.raises(upload.UploadError, match="not enough disk space"):
+        upload.upload(_dataset(tmp_path / "dataset"), "org/repo", FakeHub())
+
+
+def test_an_upload_that_would_leave_too_little_disk_space_is_refused(tmp_path, monkeypatch):
+    _upload_with_free_space(tmp_path, monkeypatch, upload.FREE_SPACE)
+
+
+def test_an_upload_refused_for_disk_space_leaves_no_snapshot_behind(tmp_path, monkeypatch):
+    _upload_with_free_space(tmp_path, monkeypatch, 0)
+    assert [path.name for path in tmp_path.iterdir()] == ["dataset"]
+
+
+def test_an_upload_leaves_the_datasets_own_scans_in_place(tmp_path):
+    dataset = _dataset(tmp_path)
+    upload.upload(dataset, "org/repo", FakeHub())
+    assert (dataset / "local" / "E2002AAA" / "full" / "0001.jpg").read_bytes() == JPEG
+
+
 def test_a_concurrent_commit_prevents_replacing_the_revision_that_was_checked(tmp_path, monkeypatch):
     dataset = _dataset(tmp_path)
     hub = FakeHub()
@@ -546,6 +615,19 @@ def test_a_document_deleted_in_review_comes_off_the_site_even_when_an_export_is_
 
 def test_a_staged_scan_does_not_prevent_retaining_the_published_document(tmp_path):
     assert "E2002AAB" in _incomplete_upload(tmp_path, ["E2002AAB"], "local/E2002AAB/full/0002.jpg")
+
+
+def test_restoring_a_published_scan_does_not_write_through_a_link_into_the_dataset(tmp_path):
+    hub = FakeHub(cache=tmp_path / "cache")
+    upload.upload(_dataset(tmp_path / "old", documents=("E2002AAA", "E2002AAB")), "org/repo", hub)
+    snapshot = _dataset(tmp_path / "snapshot")
+    original = tmp_path / "original.jpg"
+    original.write_bytes(b"the dataset's own scan")
+    linked = snapshot / "local" / "E2002AAB" / "full" / "0001.jpg"
+    linked.parent.mkdir(parents=True)
+    linked.hardlink_to(original)
+    upload._retain_previous_documents(snapshot, hub, "org/repo", hub.oid, upload.remote_files(hub, "org/repo", hub.oid), {"E2002AAB"})
+    assert original.read_bytes() == b"the dataset's own scan"
 
 
 @pytest.mark.parametrize("sidecar", [None, "[", '{"omitted": []}', '["E2002AAB", "../other"]'])
