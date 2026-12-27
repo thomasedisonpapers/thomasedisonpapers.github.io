@@ -1,10 +1,13 @@
 // The search experience shared by the search page and topic pages: query, refine sidebar, results, views and paging.
 import { catalog, dataUrl, esc, fetchJSON, icon, indexMeta, plural, sources, statusHelp, summaries, wireHelp, STATUS } from "./core.js";
-import { documentEntry } from "./cards.js";
+import { documentEntry, entryHref } from "./cards.js";
+import { FORMATS, citable, download } from "./cite.js";
+import { termsOf } from "./texttools.js";
 import { createSemantic, eligible, fuse, keywordWeight, meaningCutoff, meaningScope, meaningText, topMatches } from "./semantic.js";
 import { enhanceSelect, rangeSlider } from "./controls.js";
 import { Index, applyFilters, describeQuery, highlight, maskFields, parseQuery, runQuery, setStopwords, setVariants, sortResults, suggest, yearBounds } from "./search.js";
 
+const EXPORT_LIMIT = 200;
 const MODES = ["all", "any", "exact"];
 const ADVANCED_FIELDS = [["", "All fields"], ["title", "Title"], ["author", "Author"], ["recipient", "Recipient"], ["people", "People mentioned"],
   ["text", "Transcription"], ["place", "Place"], ["subject", "Subject"], ["type", "Document type"], ["id", "Document ID"]];
@@ -87,6 +90,9 @@ export async function mountResults(root, { within = null, placeholder = "Search 
             <div class="segmented" role="radiogroup" aria-label="View">
               <label><input type="radio" name="view" value="list"><span>${icon("list")} List</span></label>
               <label><input type="radio" name="view" value="grid"><span>${icon("layout-grid")} Grid</span></label></div>
+            <details class="export-menu"><summary class="btn">${icon("download")}Export</summary><div class="export-list">
+              ${Object.entries(FORMATS).map(([key, f]) => `<button type="button" data-export="${key}">${esc(f.label)}</button>`).join("")}
+              <p id="export-note" aria-live="polite"></p></div></details>
           </div>
         </div>
         <div class="active-filters" id="active-filters" hidden></div>
@@ -194,6 +200,22 @@ export async function mountResults(root, { within = null, placeholder = "Search 
   });
   root.querySelector("#sort").addEventListener("change", (e) => update({ sort: e.target.value, page: 1 }));
   root.querySelector("#per").addEventListener("change", (e) => update({ per: Number(e.target.value), page: 1 }));
+  // The order on show, kept so an export holds exactly what the reader sees, page after page.
+  let listed = [];
+  const exportMenu = root.querySelector(".export-menu");
+  const exportNote = root.querySelector("#export-note");
+  exportMenu.addEventListener("toggle", () => { exportNote.textContent = listed.length > EXPORT_LIMIT ? `Exports the first ${EXPORT_LIMIT} of ${listed.length.toLocaleString()} results.` : ""; });
+  exportMenu.addEventListener("keydown", (event) => { if (event.key === "Escape") { exportMenu.open = false; exportMenu.querySelector("summary").focus(); } });
+  document.addEventListener("click", (event) => { if (!exportMenu.contains(event.target)) exportMenu.open = false; });
+  exportMenu.querySelectorAll("[data-export]").forEach((b) => b.addEventListener("click", async () => {
+    if (!listed.length) { exportNote.textContent = "There is nothing to export."; return; }
+    exportNote.textContent = "Preparing the file…";
+    try {
+      const items = await summaries(listed.slice(0, EXPORT_LIMIT));
+      download(items.map((s) => citable(s, new URL(entryHref(s), location.href).href)), b.dataset.export, "edison-papers-results");
+      exportMenu.open = false;
+    } catch { exportNote.textContent = "The file could not be made just now. Please try again."; }
+  }));
   window.addEventListener("popstate", () => { state = readState(); sync(); run(); });
 
   async function run(focus = false, reveal = false) {
@@ -241,6 +263,8 @@ export async function mountResults(root, { within = null, placeholder = "Search 
         const items = slice.length ? await summaries(slice) : [];
         if (mine !== request) return null;
         clearTimeout(slow);
+        listed = ordered;
+        const find = termsOf(query);
         countEl.textContent = ordered.length ? `${plural(ordered.length, "result")}${pages > 1 ? ` · page ${page} of ${pages}` : ""}` : "No results";
         const details = root.querySelector("#details");
         const notes = own.notes || [];
@@ -251,7 +275,7 @@ export async function mountResults(root, { within = null, placeholder = "Search 
         rowsEl.innerHTML = items.length ? items.map((s) => documentEntry(s, dataset[0], {
           title: highlight(s.title, query, esc), description: s.description ? highlight(s.description, query, esc) : null,
           matched: query.clauses.length && !meaning.has(s.ordinal) ? maskFields(result.where.get(s.ordinal) || 0).join(", ") : "",
-          byMeaning: meaning.has(s.ordinal),
+          byMeaning: meaning.has(s.ordinal), find: meaning.has(s.ordinal) ? "" : find,
         })).join("") : emptyState(hints);
         renderPager(pages, page);
         renderRefine(shownCounts, filters);
@@ -320,6 +344,7 @@ export async function mountResults(root, { within = null, placeholder = "Search 
     } catch (error) {
       clearTimeout(slow);
       if (mine !== request) return;
+      listed = [];
       countEl.textContent = "Search is unavailable right now";
       rowsEl.innerHTML = `<div class="notice warn">${icon("info")}<span>The search index could not be loaded (${esc(error.message)}).
         Please try again in a moment; browsing <a href="collections.html">collections</a> still works.</span></div>`;

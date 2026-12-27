@@ -2,6 +2,8 @@
 import { catalog, crumbs, dataUrl, esc, fetchJSON, footer, header, plural, sources } from "./core.js";
 import { VOLUME_KINDS, folderEntry, volumeEntry, volumeKind } from "./cards.js";
 
+const STEP = 50;
+
 async function render() {
   header("collections.html");
   footer();
@@ -18,23 +20,32 @@ async function render() {
       ${esc(counts.slice(0, -1).join(", "))}${counts.length > 1 ? " and " : ""}${esc(counts[counts.length - 1])} so far.</p></div>
     ${groups.length ? `<div class="segmented collection-switch" role="radiogroup" aria-label="Show">
       ${tabs.map((t) => `<label><input type="radio" name="kind" value="${t.tab}"${shown === t.tab ? " checked" : ""}><span>${esc(t.plural)}</span></label>`).join("")}</div>` : ""}
-    <label class="field topic-find volume-find"${shown === "folders" ? " hidden" : ""}><span class="sr-only">Find a volume by title, ID or subject</span>
+    <label class="field topic-find volume-find"><span class="sr-only">Find a collection by title, ID or subject</span>
       <input id="volume-find" type="search" autocomplete="off" placeholder="Find by title, ID or subject"></label>
-    <div class="results" data-kind="folders" style="padding-bottom:72px"${shown === "folders" ? "" : " hidden"}>${data.folders.map((f) => folderEntry(f, dataset[0])).join("")}</div>
-    ${groups.map((g) => `<div class="results" data-kind="${g.tab}" id="${g.tab}" style="padding-bottom:72px"${shown === g.tab ? "" : " hidden"}>
-      ${g.items.map((v) => volumeEntry(v, dataset[0])).join("")}</div>`).join("")}`;
+    <p class="muted" id="found" aria-live="polite"></p>
+    <div class="results" id="list"></div>
+    <p class="more-row"><button type="button" class="btn" id="more" hidden>Show more</button></p>`;
+  const lists = { folders: { items: data.folders, entry: folderEntry }, ...Object.fromEntries(groups.map((g) => [g.tab, { items: g.items, entry: volumeEntry }])) };
+  const textOf = (item) => [item.id, item.title, item.description, item.date, ...(item.subjects || [])].join(" ").toLowerCase();
   const find = page.querySelector("#volume-find");
-  const filter = () => {
+  let tab = shown;
+  let limit = STEP;
+  // Only a batch is drawn at once: 1,300 entries together made the page slow on phones.
+  const draw = () => {
     const words = find.value.toLowerCase().split(/\s+/).filter(Boolean);
-    page.querySelectorAll(".results[data-kind]:not([data-kind=folders]) .item").forEach((item) => {
-      item.hidden = !words.every((word) => item.textContent.toLowerCase().includes(word));
-    });
+    const found = lists[tab].items.filter((item) => words.every((word) => textOf(item).includes(word)));
+    page.querySelector("#list").innerHTML = found.slice(0, limit).map((item) => lists[tab].entry(item, dataset[0])).join("");
+    page.querySelector("#found").textContent = words.length ? (found.length ? `${found.length.toLocaleString()} found` : "Nothing here matches. Try fewer words.") : "";
+    page.querySelector("#more").hidden = found.length <= limit;
   };
-  find.addEventListener("input", filter);
+  find.addEventListener("input", () => { limit = STEP; draw(); });
+  page.querySelector("#more").addEventListener("click", () => { limit += STEP; draw(); });
+  draw();
   page.querySelectorAll("input[name=kind]").forEach((radio) => radio.addEventListener("change", () => {
-    page.querySelectorAll(".results[data-kind]").forEach((list) => { list.hidden = list.dataset.kind !== radio.value; });
-    page.querySelector(".volume-find").hidden = radio.value === "folders";
-    history.replaceState(null, "", radio.value === "folders" ? location.pathname : `#${radio.value}`);
+    tab = radio.value;
+    limit = STEP;
+    draw();
+    history.replaceState(null, "", tab === "folders" ? location.pathname : `#${tab}`);
   }));
 }
 

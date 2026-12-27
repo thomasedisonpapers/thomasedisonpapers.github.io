@@ -20,6 +20,8 @@ from pathlib import Path, PurePosixPath
 from PIL import Image
 
 import describe
+import names
+import opendata
 import textindex
 from passage import key_of, passages
 
@@ -771,7 +773,7 @@ def restore_assets(out: Path, previous: dict, current: str, site_url: str) -> No
 
 
 def build(dataset: Path, web: Path, out: Path, *, allow_shrink: bool = False, dataset_url: str | None = None,
-          previous_site: str | None = None, available: set[str] | None = None) -> dict:
+          previous_site: str | None = None, available: set[str] | None = None, site_url: str | None = None) -> dict:
     """Writes the site and its data to `out`, checking page files against `available` (the dataset's listing) when given, and raises BuildError rather than publish a bad build."""
     local, manifest = load_local(dataset)
     remote = load_edisondigital(dataset)
@@ -830,7 +832,7 @@ def build(dataset: Path, web: Path, out: Path, *, allow_shrink: bool = False, da
     synonyms = read_json(web / "data" / "synonyms.json") if (web / "data" / "synonyms.json").exists() else {}
 
     # Date order, so the position of a document in every list is also its place in time.
-    ordered = sorted(records.values(), key=lambda r: (r.get("year") or 9999, r.get("date") or "", r["id"]))
+    ordered = sorted(records.values(), key=lambda r: (r.get("year") or 9999, opendata.date_key(r), r["id"]))
     summaries, terms_by_doc = [], []
     for record in ordered:
         # Account-book scans keep their mirror's thumbnail on the data host, so thousands of them never fill the site's own space.
@@ -940,6 +942,13 @@ def build(dataset: Path, web: Path, out: Path, *, allow_shrink: bool = False, da
                            "thumb": cover_summary and cover_summary["thumb"], "thumb_from": cover_summary and cover_summary["thumb_from"]})
     write_json(site_data / "topics.json", topic_list)
 
+    people, places = names.people_index(ordered, SCAN_KINDS), names.places_index(ordered, SCAN_KINDS)
+    for kind, entries in (("people", people), ("places", places)):
+        write_json(site_data / f"{kind}.json", names.listing(entries))
+        for shard, members in names.shards(entries).items():
+            write_json(site_data / kind / f"{shard}.json", members)
+    write_json(site_data / "days.json", opendata.on_this_day(ordered, SCAN_KINDS))
+
     decades = Counter((s["year"] // 10) * 10 for s in summaries if s["year"])
     recent = sorted((r for r in records.values() if r.get("status") == "approved"), key=lambda r: r.get("updated") or "", reverse=True)
     # The landing page opens on a real verified scan, the most recently verified one with a page to show.
@@ -947,10 +956,13 @@ def build(dataset: Path, web: Path, out: Path, *, allow_shrink: bool = False, da
                    or next((r for r in ordered if r.get("pages") and r.get("kind") not in SCAN_KINDS), None))
     hero = hero_record and {"id": hero_record["id"], "title": hero_record.get("title", ""), "view": hero_record["pages"][0]["view"]}
     built_at = datetime.now(timezone.utc).isoformat()
+    open_files = opendata.write_all(out, records=[r for r in ordered if r.get("kind") not in SCAN_KINDS], folders=folder_list, volumes=volume_list,
+                                    stylesheet=f"assets/{asset_revision}/css/site.css", built_at=built_at, site_url=site_url, dataset_url=dataset_url)
     catalog = {"schema": SCHEMA, "built_at": built_at, "documents": len(summaries), "approved": approved,
                "drafts": sum(1 for s in summaries if s["status"] == "draft"),
                "folders": folder_list, "topics": [t for t in topic_list if t["featured"]], "topic_count": len(topic_list),
                "volumes": [{"id": v["id"], "title": v["title"]} for v in volume_list], "openings": len(openings),
+               "people": len(people), "places": len(places), "downloads": open_files,
                "decades": dict(sorted(decades.items())),
                "recent": [ordinal_of[r["id"]] for r in recent[:12]], "hero": hero,
                "sources": {"local": len(local), "edisondigital": len(remote)},
@@ -1056,6 +1068,7 @@ def main(argv=None) -> int:
     parser.add_argument("--out", required=True, help="Where the built site goes")
     parser.add_argument("--hf-repo", help="Build from this public Hugging Face dataset and use its revision for page files")
     parser.add_argument("--previous-site", help="Restore the previous public site's static assets using its saved pointer")
+    parser.add_argument("--site-url", help="The site's public address, needed for the sitemap, IIIF manifests and letter metadata")
     parser.add_argument("--allow-shrink", action="store_true", help="Publish even though documents were removed")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -1066,7 +1079,7 @@ def main(argv=None) -> int:
         if args.hf_repo:
             dataset, dataset_url, available = download_public_dataset(args.hf_repo, dataset)
         build(dataset, Path(args.web), Path(args.out), allow_shrink=args.allow_shrink, dataset_url=dataset_url,
-              previous_site=args.previous_site, available=available)
+              previous_site=args.previous_site, available=available, site_url=args.site_url)
     except BuildError as exc:
         logger.error("build refused: %s", exc)
         return 1

@@ -896,3 +896,15 @@ def test_cluster_centres_are_stored_as_directions_with_their_lengths_beside_them
     revision = json.loads((dataset / "site" / "data" / "current.json").read_text("utf-8"))["revision"]
     centre = np.frombuffer((dataset / "site" / "data" / revision / "vectors" / "centroids.i8").read_bytes(), dtype=np.int8)
     assert (int(centre[0]), _vector_meta(dataset)["centre_norms"]) == (127, [1.0])
+
+
+def test_a_build_lists_the_people_its_documents_name(dataset):
+    path = dataset / "dataset" / "local" / "E2002AAA" / "record.json"
+    path.write_text(json.dumps({**json.loads(path.read_text("utf-8")), "author": "Rau, Louis"}), "utf-8")
+    _build(dataset)
+    assert _data(dataset, "people.json") == [["rau-louis", "Rau, Louis", 1]]
+
+
+def test_the_catalogue_names_the_open_data_files_that_were_made(dataset):
+    _build(dataset, site_url="https://archive.example")
+    assert _data(dataset, "catalog.json")["downloads"] == ["documents.csv", "volumes.csv", "letters.xml"]

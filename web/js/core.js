@@ -159,6 +159,11 @@ export function indexMeta() {
   return remember(cache, "meta", async () => fetchJSON(await dataUrl("index/meta.json")));
 }
 
+/** Whether the builder made this document an IIIF manifest, which needs a scan's size; kept identical to builder/opendata.py. */
+export function hasManifest(record) {
+  return (record.pages || []).some((p) => p.width && p.height && p.view);
+}
+
 export const STATUS = {
   approved: { label: "Verified", icon: "badge-check", note: "An editor has checked this transcription against the original." },
   draft: { label: "Under review", icon: "clock", note: "Transcribed, and waiting for an editor to check it, so it may contain mistakes." },
@@ -237,7 +242,7 @@ BROWSER && document.addEventListener("scroll", () => closeHelp(), true);
 BROWSER && document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeHelp(); });
 BROWSER && document.addEventListener("click", (event) => { if (!event.target.closest(".help-pop")) closeHelp(); });
 
-const NAV = [["topics.html", "Topics"], ["collections.html", "Collections"], ["search.html", "Search"], ["about.html", "About"]];
+const NAV = [["topics.html", "Topics"], ["people.html", "People"], ["places.html", "Places"], ["collections.html", "Collections"], ["search.html", "Search"], ["about.html", "About"]];
 
 function themeLabel() {
   const dark = document.documentElement.dataset.theme === "dark";
@@ -256,6 +261,7 @@ export function header(current, { search = true } = {}) {
       <div class="header-tools">
         ${search ? `<form class="header-search" action="search.html" role="search"><label class="field">${icon("search")}
           <span class="sr-only">Search the archive</span><input name="q" type="search" placeholder="Search the archive" autocomplete="off"></label></form>` : ""}
+        <a class="list-link" href="saved.html"${current === "saved.html" ? ' aria-current="page"' : ""}>${icon("bookmark")}<span>My list</span></a>
         <button class="theme-toggle" type="button">${themeLabel()}</button></div></div></div>`;
   const toggle = el.querySelector(".theme-toggle");
   toggle.addEventListener("click", () => {
@@ -303,8 +309,8 @@ export async function footer() {
   el.innerHTML = `<div class="wrap">
     <div><h3>The Edison Papers</h3><p>Documents from the Thomas A. Edison Papers at Rutgers, each shown beside its transcription.
       Documents marked Verified have been checked by an editor.</p></div>
-    <div><h3>Explore</h3><ul><li><a href="topics.html">Topics</a></li><li><a href="collections.html">Collections</a></li>
-      <li><a href="search.html">Search</a></li><li><a href="about.html">About and downloads</a></li></ul></div>
+    <div><h3>Explore</h3><ul><li><a href="topics.html">Topics</a></li><li><a href="people.html">People and companies</a></li><li><a href="places.html">Places</a></li><li><a href="collections.html">Collections</a></li>
+      <li><a href="search.html">Search</a></li><li><a href="about.html">About</a></li><li><a href="about.html#data">Data for researchers</a></li></ul></div>
     <div><h3>Rights</h3><ul><li>Scans courtesy of Thomas Edison National Historical Park</li><li>Transcriptions and metadata: CC0 1.0</li>
       <li>Logo: “Thomas Alva Edison” by Phill, Noun Project</li></ul></div>
     <div class="legal"><span id="stamp">Loading catalogue…</span><span>Thomas A. Edison Papers, Rutgers University</span></div></div>`;
@@ -313,7 +319,7 @@ export async function footer() {
     const built = new Date(data.built_at);
     const days = (Date.now() - built.getTime()) / 86400000;
     el.querySelector("#stamp").textContent = `Catalogue updated ${built.toLocaleDateString(undefined, { dateStyle: "long" })}` +
-      ` · ${data.documents.toLocaleString()} documents, ${data.approved.toLocaleString()} verified` +
+      ` · ${plural(holdings(data).papers, "document")} and ${plural(holdings(data).scans, "scan")} of notebooks and account books, ${data.approved.toLocaleString()} verified` +
       (days > 14 ? " · This catalogue is more than two weeks old, so newer documents may be missing." : "");
   } catch {
     el.querySelector("#stamp").textContent = "The catalogue could not be loaded just now.";
@@ -333,10 +339,26 @@ export function crumbs(items) {
   }).join("")}</nav>`;
 }
 
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+/** A catalogue date in words; an unknown day or month ("1885-10-00") is left out, and any other wording is shown as it stands. */
+export function formatDate(value) {
+  const text = String(value || "").trim();
+  const [, year, month, day] = text.match(/^(\d{4})-(\d{1,2})(?:-(\d{1,2}))?$/) || [];
+  if (!year || Number(month) > 12 || Number(day) > 31) return text;
+  const name = MONTHS[Number(month) - 1];
+  return !name ? year : Number(day) ? `${name} ${Number(day)}, ${year}` : `${name} ${year}`;
+}
+
+/** Papers and scanned volume pages, counted apart: calling 87,000 notebook scans "documents" misstated the collection. */
+export function holdings(data) {
+  const scans = data.openings || 0;
+  return { papers: Math.max(0, (data.documents || 0) - scans), scans };
+}
+
 // The facts under a title, each with its icon, in the order archives list them: date, people, type, collection.
 export function facts(s, { collection = true } = {}) {
   const items = [];
-  if (s.date) items.push(`<li>${icon("calendar")}${esc(s.date)}</li>`);
+  if (s.date) items.push(`<li>${icon("calendar")}${esc(formatDate(s.date))}</li>`);
   if (s.author || s.recipient) {
     items.push(`<li>${icon("user")}<span>${esc(s.author || "Unknown")}${s.recipient ? ` to ${esc(s.recipient)}` : ""}</span></li>`);
   }

@@ -1,5 +1,5 @@
 // The landing page: one clear search, then ways in by topic, decade, recently verified work and collection.
-import { catalog, esc, footer, header, icon, logoUrl, plural, sources, summaries, thumbHtml, statusHelp, wireHelp } from "./core.js";
+import { catalog, esc, fetchJSON, footer, formatDate, header, holdings, icon, dataUrl, logoUrl, plural, sources, summaries, thumbHtml, statusHelp, wireHelp } from "./core.js";
 import { entryHref, folderEntry, topicCard } from "./cards.js";
 import { enhanceSelect } from "./controls.js";
 
@@ -14,11 +14,17 @@ async function render() {
   const { dataset } = await sources();
   const base = dataset[0];
   const recent = data.recent.length ? await summaries(data.recent) : [];
+  const { papers, scans } = holdings(data);
+  const now = new Date();
+  const today = `${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const onThisDay = await dataUrl("days.json").then(fetchJSON).then((days) => summaries((days[today] || []).slice(0, 12))).catch(() => []);
   const maxDecade = Math.max(1, ...Object.values(data.decades));
   const keys = Object.keys(data.decades).map(Number);
   const decades = [];
   for (let d = Math.min(1860, ...keys); d <= Math.max(1930, ...keys); d += 10) decades.push(d);
 
+  const shelfItem = (s) => `<a class="shelf-item" href="${entryHref(s)}">
+      ${thumbHtml(s, base, { alt: "" })}<strong>${esc(s.title)}</strong><span>${esc(formatDate(s.date) || "Undated")}</span></a>`;
   document.querySelector("main").innerHTML = `
   <section class="hero"><div class="wrap">
     <img class="hero-logo" src="${esc(logoUrl())}" alt="">
@@ -35,24 +41,31 @@ async function render() {
     <input type="hidden" name="q">
     <div class="popular"><span>Popular:</span>${POPULAR.map(([label, q]) => `<a class="chip" href="search.html?q=${encodeURIComponent(q)}">${esc(label)}</a>`).join("")}</div>
     <div class="stats">
-      <div><strong>${data.documents.toLocaleString()}</strong><span>documents</span></div>
+      <div><strong>${papers.toLocaleString()}</strong><span>letters and papers</span></div>
+      ${scans ? `<div><strong>${scans.toLocaleString()}</strong><span>notebook and ledger scans</span></div>` : ""}
       <div><strong>${data.approved.toLocaleString()}</strong><span>verified by editors</span></div>
-      <div><strong>${data.folders.length.toLocaleString()}</strong><span>collections</span></div>
-      <div><strong>${keys.length ? `${Math.min(...keys)}s–${Math.max(...keys)}s` : "—"}</strong><span>date range</span></div>
+      ${data.people ? `<div><strong>${data.people.toLocaleString()}</strong><span>people and companies</span></div>` : ""}
     </div>
   </div><a class="hero-next" href="#begin">Ways to begin${icon("chevron-down")}</a></section>
 
   <section class="block alt" id="begin"><div class="wrap">
-    <div class="block-head"><div><h2>Three ways to begin</h2><p>Free to use, with nothing to sign up for.</p></div></div>
+    <div class="block-head"><div><h2>Four ways to begin</h2><p>Free to use, with nothing to sign up for.</p></div></div>
     <div class="ways">
       <div class="way">${icon("search")}<h3>Search everything</h3><p>Names, places, inventions or a phrase in quotes. Narrow the results by date,
         collection or document type.</p></div>
       <div class="way">${icon("layers")}<h3>Browse a topic</h3><p>Start from a subject such as the phonograph or the family letters, and see
         every document about it.</p></div>
+      <div class="way">${icon("user")}<h3><a href="people.html">Follow a person</a></h3><p>See what someone wrote, received and is mentioned in, and whom
+        they corresponded with. <a href="places.html">Places</a> work the same way.</p></div>
       <div class="way">${icon("book-open")}<h3>Read side by side</h3><p>Open a document to see the original page beside its transcription, then
         download the PDF, the images or the data.</p></div>
     </div>
   </div></section>
+
+  ${onThisDay.length ? `<section class="block"><div class="wrap">
+    <div class="block-head"><div><h2>On this day</h2><p>Written on ${esc(formatDate(`2000-${today}`).replace(", 2000", ""))}, in years past.</p></div></div>
+    <div class="shelf">${onThisDay.map(shelfItem).join("")}</div>
+  </div></section>` : ""}
 
   <section class="block"><div class="wrap">
     <div class="block-head"><div><h2>Browse by topic</h2><p>Each topic gathers the documents the editors filed under a subject, across every collection.</p></div>
@@ -61,7 +74,7 @@ async function render() {
   </div></section>
 
   <section class="block alt"><div class="wrap">
-    <div class="block-head"><div><h2>Browse by decade</h2><p>The surviving documents from each decade. Choose one to read them in date order.</p></div></div>
+    <div class="block-head"><div><h2>Browse by decade</h2><p>Documents, notebook pages and ledgers from each decade. Choose one to read them in date order.</p></div></div>
     <div class="timeline">${decades.map((d) => {
       const n = data.decades[d] || 0;
       return `<a class="decade${n ? "" : " empty"}" href="search.html?q=${encodeURIComponent(`year:${d}..${d + 9}`)}&amp;sort=oldest"
@@ -73,8 +86,7 @@ async function render() {
   ${recent.length ? `<section class="block"><div class="wrap">
     <div class="block-head"><div><h2>Recently verified</h2><p>The latest documents an editor has checked against the original. ${statusHelp()}</p></div>
       <a class="see-all" href="search.html?status=approved">All verified ${icon("chevron-right")}</a></div>
-    <div class="shelf">${recent.map((s) => `<a class="shelf-item" href="${entryHref(s)}">
-      ${thumbHtml(s, base, { alt: "" })}<strong>${esc(s.title)}</strong><span>${esc(s.date || "Undated")}</span></a>`).join("")}</div>
+    <div class="shelf">${recent.map(shelfItem).join("")}</div>
   </div></section>` : ""}
 
   <section class="block alt"><div class="wrap">

@@ -19,9 +19,14 @@ export function scanPane({ unit = "page", strip = false } = {}) {
         ${tool("next", "chevron-right", `Next ${unit}`, "Next")}<span class="spacer"></span>
         ${tool("out", "zoom-out", "Zoom out", "Zoom out")}${tool("in", "zoom-in", "Zoom in", "Zoom in")}<span class="sep" aria-hidden="true"></span>
         ${tool("fit", "maximize-2", `Fit the whole ${unit}`, `Fit ${unit}`)}${tool("width", "unfold-horizontal", `Fit the ${unit} width`, "Fit width")}
-        ${tool("turn", "rotate-cw", "Rotate a quarter turn", "Rotate")}<span class="sep" aria-hidden="true"></span>
+        ${tool("turn", "rotate-cw", "Rotate a quarter turn", "Rotate")}${tool("adjust", "contrast", "Adjust brightness and contrast, or invert the scan", "Adjust")}<span class="sep" aria-hidden="true"></span>
         ${tool("focus", "maximize", "Focus: fill the window with the scan and text", "Focus")}
       </div>
+      <div class="adjust" id="adjust" role="group" aria-label="Adjust the scan" hidden>
+        <label>Brightness <input type="range" data-adjust="brightness" min="40" max="200" value="100"></label>
+        <label>Contrast <input type="range" data-adjust="contrast" min="40" max="300" value="100"></label>
+        <label class="opt"><input type="checkbox" data-adjust="invert"> Invert</label>
+        <button type="button" class="btn small" data-adjust-reset>Reset</button></div>
       <div class="viewer" role="img" tabindex="0" aria-roledescription="scan viewer" aria-label="${esc(Unit)}. Plus and minus zoom, arrow keys move, R rotates.">
         <img alt=""><div class="state" hidden></div></div>
       ${strip ? `<nav class="strip" aria-label="${esc(Unit)}s"></nav>` : ""}
@@ -37,8 +42,10 @@ export function mobileSwitch() {
     <label><input type="radio" name="show" value="text"><span>${icon("file-text")} Transcription</span></label></div>`;
 }
 
-export function wireMobileSwitch(page) {
+/** `openText` opens a phone on the text: arriving from a search, the words found are marked there. */
+export function wireMobileSwitch(page, openText = false) {
   page.querySelectorAll("input[name=show]").forEach((r) => r.addEventListener("change", () => { page.querySelector(".reader").dataset.show = r.value; }));
+  if (openText) page.querySelector("input[name=show][value=text]").click();
 }
 
 // The divider between scan and text: dragged, moved with the arrow keys, reset with a double-click, and remembered.
@@ -93,10 +100,28 @@ export function wireFocus(button) {
 
 export function wireTabs(page) {
   const tabs = [...page.querySelectorAll(".tabs [role=tab]")];
-  tabs.forEach((tab) => tab.addEventListener("click", () => {
-    tabs.forEach((t) => t.setAttribute("aria-selected", String(t === tab)));
+  const select = (tab) => {
+    tabs.forEach((t) => { t.setAttribute("aria-selected", String(t === tab)); t.tabIndex = t === tab ? 0 : -1; });
     page.querySelectorAll("[data-panel]").forEach((p) => { p.hidden = p.dataset.panel !== tab.dataset.tab; });
-  }));
+  };
+  tabs.forEach((tab, n) => {
+    const panel = page.querySelector(`[data-panel="${tab.dataset.tab}"]`);
+    tab.id = `tab-${tab.dataset.tab}`;
+    panel.id = `panel-${tab.dataset.tab}`;
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", tab.id);
+    tab.setAttribute("aria-controls", panel.id);
+    tab.tabIndex = tab.getAttribute("aria-selected") === "true" ? 0 : -1;
+    tab.addEventListener("click", () => select(tab));
+    tab.addEventListener("keydown", (event) => {
+      const to = { ArrowRight: n + 1, ArrowLeft: n - 1, Home: 0, End: tabs.length - 1 }[event.key];
+      if (to === undefined) return;
+      event.preventDefault();
+      const next = tabs[(to + tabs.length) % tabs.length];
+      select(next);
+      next.focus();
+    });
+  });
 }
 
 export class Viewer {
@@ -131,11 +156,31 @@ export class Viewer {
     this.el.addEventListener("pointermove", (e) => this.move(e));
     ["pointerup", "pointercancel", "pointerleave"].forEach((t) => this.el.addEventListener(t, (e) => this.up(e)));
     this.el.addEventListener("keydown", (e) => this.key(e));
+    this.wireAdjust();
     this.mode = "page";
     // A chosen fit holds as the window or the divider changes size; a reader's own zoom is left alone.
     new ResizeObserver(() => { if (this.img.naturalWidth && this.mode !== "free") this.fit(); }).observe(this.el);
     this.buildStrip();
     this.show(start);
+  }
+
+  // Faded ink and dark microfilm often become readable with more contrast; the setting holds from page to page.
+  wireAdjust() {
+    const panel = this.pane.querySelector(".adjust");
+    const button = this.pane.querySelector("[data-act=adjust]");
+    const inputs = [...panel.querySelectorAll("[data-adjust]")];
+    const apply = () => {
+      const [brightness, contrast, invert] = inputs;
+      this.img.style.filter = `brightness(${brightness.value}%) contrast(${contrast.value}%)${invert.checked ? " invert(1)" : ""}`;
+    };
+    button.setAttribute("aria-expanded", "false");
+    button.setAttribute("aria-controls", panel.id);
+    button.addEventListener("click", () => { panel.hidden = !panel.hidden; button.setAttribute("aria-expanded", String(!panel.hidden)); });
+    inputs.forEach((input) => input.addEventListener("input", apply));
+    panel.querySelector("[data-adjust-reset]").addEventListener("click", () => {
+      inputs.forEach((input) => { if (input.type === "checkbox") input.checked = false; else input.value = "100"; });
+      apply();
+    });
   }
 
   async buildStrip() {
