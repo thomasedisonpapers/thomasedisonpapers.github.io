@@ -1,9 +1,13 @@
 // A document read side by side: the scan with zoom, pan and turning on the left, its transcription and details on the right.
-import { STATUS, badge, catalog, crumbs, dataPath, dataUrl, datasetUrls, esc, facts, fetchJSON, footer, header, icon, indexMeta, param, plural,
+import { STATUS, badge, catalog, crumbs, dataPath, dataUrl, datasetUrls, esc, facts, fetchJSON, footer, formatDate, hasManifest, header, icon, indexMeta, param, plural,
   sources, statusHelp, summaries, validId, wireHelp } from "./core.js";
 import { Index, fold } from "./search.js";
 import { renderTranscription } from "./transcript.js";
 import { entryHref, relatedShelf } from "./cards.js";
+import { FORMATS, citable, coins, download, plainCitation } from "./cite.js";
+import { nameLinks } from "./names.js";
+import { saveButton } from "./saved.js";
+import { TextTools, textTools } from "./texttools.js";
 import { Viewer, mobileSwitch, scanPane, wireFocus, wireMobileSwitch, wireSplitter, wireTabs } from "./reader.js";
 
 const EDISONDIGITAL = "https://edisondigital.rutgers.edu/";
@@ -36,17 +40,21 @@ async function loadDocument(revision, id, folderId) {
   return position === -1 ? null : { folder, record: folder.documents[position], position };
 }
 
-function citation(record) {
-  const parts = [record.author, `“${record.title}”`, record.date, `Document ${record.id}`, "The Edison Papers, Rutgers University"];
-  // The document's own address, without whatever page or view the reader had open, so a citation survives a move to a new domain.
-  const address = new URL(`document.html?id=${encodeURIComponent(record.id)}`, location.href).href;
-  return `${parts.filter(Boolean).join(", ")}. ${address} (accessed ${new Date().toLocaleDateString(undefined, { dateStyle: "long" })}).`;
+// The document's own address, without whatever page or view the reader had open, so a citation stays the same for everyone.
+function addressOf(record) {
+  return new URL(`document.html?id=${encodeURIComponent(record.id)}`, location.href).href;
+}
+
+/** A record as listings describe it, for My list. */
+function listed(record) {
+  return { ...record, folder: record.folder?.id || "", folder_title: record.folder?.title || "", pages: (record.pages || []).length,
+    thumb: record.pages?.[0]?.thumb || "", thumb_from: "dataset" };
 }
 
 function aboutTable(record) {
-  const rows = [["Document ID", record.id], ["Title", record.title], ["Date", record.date], ["Type", record.type], ["Author", record.author],
-    ["Recipient", record.recipient], ["Place", record.place], ["People mentioned", (record.names || []).concat(record.mentioned || [])],
-    ["Places", record.places], ["Subjects", record.subjects], ["Microfilm", record.microfilm], ["Editors' notes", record.editors_notes],
+  const rows = [["Document ID", record.id], ["Title", record.title], ["Date", formatDate(record.date)], ["Type", record.type], ["Author", record.author, "people"],
+    ["Recipient", record.recipient, "people"], ["Place", record.place, "places"], ["People mentioned", (record.names || []).concat(record.mentioned || []), "people"],
+    ["Places", record.places, "places"], ["Subjects", record.subjects], ["Microfilm", record.microfilm], ["Editors' notes", record.editors_notes],
     ["Marginal notes", record.marginal_notes], ["Pages", record.pages && record.pages.length ? String(record.pages.length) : ""]];
   const external = record.edisondigital && String(record.edisondigital.document || "").startsWith(EDISONDIGITAL);
   const collection = record.folder;
@@ -54,9 +62,9 @@ function aboutTable(record) {
   const collectionValue = collection?.id
     ? `<a href="folder.html?id=${encodeURIComponent(collection.id)}">${collectionLabel}</a>`
     : collectionLabel;
-  return `<dl class="about-table">${rows.map(([label, value]) => {
+  return `<dl class="about-table">${rows.map(([label, value, kind]) => {
     const list = Array.isArray(value) ? [...new Set(value.filter(Boolean))] : value ? [value] : [];
-    return list.length ? `<dt>${esc(label)}</dt><dd>${list.map(esc).join("; ")}</dd>` : "";
+    return list.length ? `<dt>${esc(label)}</dt><dd>${kind ? nameLinks(list, kind) : list.map(esc).join("; ")}</dd>` : "";
   }).join("")}
     ${collectionValue ? `<dt>Collection</dt><dd>${collectionValue}</dd>` : ""}
     <dt>Transcription</dt><dd>${badge(record.status)}</dd>
@@ -99,6 +107,7 @@ async function render() {
   document.title = `${record.title} · The Edison Papers`;
   page.classList.add("doc-page");
   const notice = NOTICES[record.status];
+  const { downloads = [] } = await catalog();
   const pages = record.pages || [];
   const previous = folder?.documents[position - 1];
   const next = folder?.documents[position + 1];
@@ -111,8 +120,9 @@ async function render() {
   <div class="doc-head">
     <h1>${esc(record.title)}</h1>
     ${facts(record, { collection: false })}
-    <div class="status-line">${badge(record.status)}<span>${esc((STATUS[record.status] || STATUS.none).note)}</span>
-      ${updated && !Number.isNaN(updated.getTime()) ? `<span class="muted">Updated ${esc(updated.toLocaleDateString(undefined, { dateStyle: "long" }))}</span>` : ""}</div>
+    <div class="status-line">${badge(record.status)}${notice ? "" : `<span>${esc((STATUS[record.status] || STATUS.none).note)}</span>`}
+      ${updated && !Number.isNaN(updated.getTime()) ? `<span class="muted">Updated ${esc(updated.toLocaleDateString(undefined, { dateStyle: "long" }))}</span>` : ""}
+      ${saveButton(listed(record), "btn small")}<button type="button" class="btn small" id="copy-link">${icon("copy")}<span>Copy link</span></button>${coins(citable(record, addressOf(record)))}</div>
     ${notice ? `<div class="notice ${record.status === "draft" ? "warn" : "info"}" role="note">${icon(notice[0])}<span><strong>${esc(notice[1])}</strong>${notice[2] ? ` ${esc(notice[2])}` : ""}</span></div>` : ""}
     <p class="notice info" id="newer" hidden>${icon("info")}<span>A newer version of this document is available. <a href="">Refresh</a></span></p>
   </div>
@@ -125,7 +135,7 @@ async function render() {
         <button role="tab" aria-selected="false" data-tab="details" title="About this document">${icon("info")}<span class="lbl">About</span></button>
         <button role="tab" aria-selected="false" data-tab="downloads" title="Download and cite">${icon("download")}<span class="lbl">Download &amp; cite</span></button></div>
       <div class="text-scroll">
-        <div data-panel="text"><div class="transcription">${record.transcription ? renderTranscription(record.transcription)
+        <div data-panel="text">${record.transcription ? textTools({ value: param("find") }) : ""}<div class="transcription">${record.transcription ? renderTranscription(record.transcription)
           : `<p class="muted" style="font-family:var(--ui)">This document has not been transcribed yet. The scan is shown on the left.</p>`}</div></div>
         <div data-panel="details" hidden>${aboutTable(record)}</div>
         <div data-panel="downloads" hidden><div class="download-list">
@@ -133,9 +143,11 @@ async function render() {
             : `<button class="download btn-reset" type="button" id="print" style="border:1px solid var(--hairline);background:none;text-align:left;font:inherit;cursor:pointer">${icon("printer")}<div><strong>Print or save as PDF</strong><span>The transcription and its details</span></div></button>`}
           <a class="download" id="dl-json" href="#" download="${esc(record.id)}.json">${icon("braces")}<div><strong>Data (JSON)</strong><span>Every field of this record</span></div></a>
           ${pages.length ? `<div class="download" style="flex-wrap:wrap">${icon("image")}<div><strong>Page images</strong><span>Full size: ${pages.map((p) => `<a data-full="${esc(p.n)}" href="#">page ${esc(p.n)}</a>`).join(", ")}</span></div></div>` : ""}
+          ${downloads.includes("iiif") && hasManifest(record) ? `<a class="download" href="iiif/${encodeURIComponent(record.id)}/manifest.json" target="_blank" rel="noopener">${icon("layers")}<div><strong>IIIF manifest</strong><span>Opens these scans in Mirador, Universal Viewer or Tropy</span></div></a>` : ""}
         </div>
         <h3 style="margin:24px 0 4px">Cite this document</h3><p class="cite" id="cite"></p>
-        <button class="btn" type="button" id="copy-cite">${icon("copy")}Copy citation</button></div>
+        <button class="btn" type="button" id="copy-cite">${icon("copy")}Copy citation</button>
+        ${["ris", "bib"].map((key) => `<button class="btn" type="button" data-cite="${key}">${icon("download")}${esc(FORMATS[key].label)}</button>`).join("\n        ")}</div>
       </div>
     </section>
   </div>
@@ -154,12 +166,19 @@ async function render() {
   await wireDownloads(record);
   wireTabs(page);
   // The transcription marks where the page on screen begins, so the reader can find their place in the text.
-  const onShow = (index) => document.querySelectorAll(".tp-page-break").forEach((b) => b.classList.toggle("current", Number(b.dataset.page) === index + 1));
-  const viewer = new Viewer(page.querySelector(".scan-pane"), pages, { title: record.title, onShow });
+  const onShow = (index) => {
+    const url = new URL(location.href);
+    if (index) url.searchParams.set("page", pages[index].n); else url.searchParams.delete("page");
+    history.replaceState(null, "", url);
+    document.querySelectorAll(".tp-page-break").forEach((b) => b.classList.toggle("current", Number(b.dataset.page) === index + 1));
+  };
+  const start = Math.max(0, pages.findIndex((p) => p.n === Number(param("page"))));
+  const viewer = new Viewer(page.querySelector(".scan-pane"), pages, { title: record.title, start, onShow });
+  if (record.transcription) new TextTools(page.querySelector(".text-tools"), page.querySelector(".transcription"));
   wireSplitter(page.querySelector(".reader"), page.querySelector(".splitter"));
   wireFocus(page.querySelector("[data-act=focus]"));
   page.querySelectorAll("[data-goto]").forEach((b) => b.addEventListener("click", () => viewer.show(Number(b.dataset.goto) - 1)));
-  wireMobileSwitch(page);
+  wireMobileSwitch(page, Boolean(param("find")));
   watchForNewer(record);
 }
 
@@ -177,7 +196,15 @@ async function wireDownloads(record) {
   }
   const print = page.querySelector("#print");
   if (print) print.addEventListener("click", () => window.print());
-  const cite = citation(record);
+  const item = citable(record, addressOf(record));
+  page.querySelectorAll("[data-cite]").forEach((b) => b.addEventListener("click", () => download([item], b.dataset.cite, record.id)));
+  page.querySelector("#copy-link").addEventListener("click", async (event) => {
+    const label = event.currentTarget.querySelector("span");
+    const url = new URL(location.href);
+    url.searchParams.delete("find");
+    try { await navigator.clipboard.writeText(url.href); label.textContent = "Link copied"; } catch { label.textContent = "Copy it from the address bar"; }
+  });
+  const cite = plainCitation(item);
   page.querySelector("#cite").textContent = cite;
   page.querySelector("#copy-cite").addEventListener("click", async (event) => {
     const button = event.currentTarget;

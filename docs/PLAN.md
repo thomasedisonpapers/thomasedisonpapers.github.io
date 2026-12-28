@@ -675,3 +675,23 @@ Notebooks add about 150,000 passages, which would have made the single vector fi
   new notebook passages were encoded, on Amarel (job 64362128). `embed.py plan --collections accounts,notebooks` names
   them; the host's publish script switches to it in the same gap between runs that its store receives the vectors,
   because `collect` deletes unplanned finished vectors and the host would otherwise encode them on its CPU.
+
+## Research tools (26 December)
+
+- **People and places** (`builder/names.py`, `people.html`, `person.html`, `places.html`, `place.html`):
+  - each name has a page with what the person wrote, received and is mentioned in, their correspondents, and the search tools;
+  - spellings are merged only when they differ in punctuation, capitals or accents. "Edison, Thomas A." and "Edison, Thomas
+    Alva" stay apart and are offered to the reader as possibly the same person, because joining them is an editor's decision;
+  - a name seen only on ledger or notebook scans must appear on three to be listed: the scans name about 70,000 people, many misread;
+  - `nameId` in `web/js/names.js` and `name_id` in `builder/names.py` must agree; `tests/fixtures/names.json` checks both.
+- **Citing and saving** (`cite.js`, `saved.js`, `saved.html`): RIS, BibTeX and CSV for a document, a scan, the first 200 results of a
+  search, or My list. COinS is embedded for Zotero, which ignores JSON-LD. My list and its notes stay in `localStorage`; a shared link
+  carries only document IDs.
+- **Reading** (`texttools.js`, `reader.js`): find in a document or across a whole volume, a search's words marked on arrival, text size,
+  brightness, contrast and invert, and a link to the page on show.
+- **Open data** (`builder/opendata.py`): `downloads/documents.csv`, `volumes.csv` and `letters.xml` (CMIF), `iiif/{ID}/manifest.json`,
+  `plain/` pages without JavaScript and `sitemap.xml`. The letter metadata, manifests and sitemap need `--site-url`, which the deploy passes; `catalog.json` lists the
+  files made, and the site links only to those.
+- **Fixed:** unpadded dates ("1920-1-11") sorted out of order; notebook and ledger scans were counted as documents; the no-JavaScript
+  message pointed to pages that did not exist; the collections page drew all 1,328 entries at once.
+- **Not done:** authority IDs (VIAF, GeoNames) for names, and a way for readers to report a mistake, which needs an address to send it to.

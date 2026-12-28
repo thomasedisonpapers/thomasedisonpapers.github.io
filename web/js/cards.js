@@ -1,5 +1,7 @@
 // The repeated pieces of every listing: topic cards, collection entries and document entries.
-import { STATUS, badge, esc, facts, icon, plural, thumbHtml } from "./core.js";
+import { STATUS, badge, esc, facts, formatDate, icon, plural, thumbHtml } from "./core.js";
+import { citable, coins } from "./cite.js";
+import { saveButton } from "./saved.js";
 
 export function topicCard(t, base) {
   return `<a class="topic" href="topic.html?id=${encodeURIComponent(t.id)}">
@@ -60,8 +62,9 @@ export function volumeEntry(v, base) {
 }
 
 // `title` and `description` may arrive already highlighted (escaped, with <mark>); otherwise they are escaped here.
-export function documentEntry(s, base, { title = null, description = null, matched = "", collection = true, byMeaning = false } = {}) {
-  const href = entryHref(s);
+export function documentEntry(s, base, { title = null, description = null, matched = "", collection = true, byMeaning = false, find = "" } = {}) {
+  // The words searched for travel with the link, so the reader opens with them marked.
+  const href = esc(entryHref(s) + (find ? `&find=${encodeURIComponent(find)}` : ""));
   return `<article class="item">
     <a href="${href}" tabindex="-1" aria-hidden="true">${thumbHtml(s, base, { alt: "" })}</a>
     <div class="item-body"><a class="item-title" href="${href}">${title ?? esc(s.title)}</a>
@@ -71,12 +74,12 @@ export function documentEntry(s, base, { title = null, description = null, match
         // The opening's own ID counts scans from zero, so a reader sees the book and its scan number instead.
         ? `<span>${esc(s.volume)}, scan ${esc(s.scan)}</span>` : `<span>${esc(s.id)}</span>${s.pages ? `<span>${plural(s.pages, "page")}</span>` : ""}`}
         ${matched ? `<span>Matched in ${esc(matched)}</span>` : ""}
-        ${byMeaning ? `<span class="by-meaning" title="None of your words appear here, but it is about the same thing">${icon("sparkles")}Matched by meaning</span>` : ""}</div></div></article>`;
+        ${byMeaning ? `<span class="by-meaning" title="None of your words appear here, but it is about the same thing">${icon("sparkles")}Matched by meaning</span>` : ""}${saveButton(s)}</div></div>${typeof location === "undefined" ? "" : coins(citable(s, new URL(entryHref(s), location.href).href))}</article>`;
 }
 
 /** A row of documents related by meaning, each a thumbnail with its title, date and status, linking to the document. */
 export function relatedShelf(items, base) {
   return items.map((s) => `<a class="shelf-item" href="${entryHref(s)}">
     ${thumbHtml(s, base, { alt: "" })}<strong>${esc(s.title)}</strong>
-    <span>${esc(s.date || "Undated")} · ${esc((STATUS[s.status] || STATUS.none).label)}</span></a>`).join("");
+    <span>${esc(formatDate(s.date) || "Undated")} · ${esc((STATUS[s.status] || STATUS.none).label)}</span></a>`).join("");
 }

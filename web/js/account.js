@@ -4,6 +4,9 @@ import { Viewer, mobileSwitch, scanPane, wireFocus, wireMobileSwitch, wireSplitt
 import { renderOpening } from "./ledger.js";
 import { renderLatex } from "./latex.js";
 import { volumeHref, volumeKind } from "./cards.js";
+import { FORMATS, citable, coins, download } from "./cite.js";
+import { retarget, saveButton } from "./saved.js";
+import { TextTools, findRanges, textTools } from "./texttools.js";
 
 const VOLUME_ID = /^[A-Za-z0-9_-]+$/;
 const EDISONDIGITAL = "https://edisondigital.rutgers.edu/";
@@ -46,6 +49,14 @@ export function scanPages(volume, mirrored = new Set()) {
 export function citation(volume, n, href) {
   const parts = [`“${volume.title}”`, `${volumeKind(volume.collection).name} ${volume.id}`, n ? `scan ${n}` : "", "The Edison Papers, Rutgers University"];
   return `${parts.filter(Boolean).join(", ")}. ${href} (accessed ${new Date().toLocaleDateString(undefined, { dateStyle: "long" })}).`;
+}
+
+/** An opening's words, for finding which of a volume's scans hold them. */
+export function openingWords(opening) {
+  const pages = (opening.pages || []).flatMap((p) => [...(p.lines || []),
+    ...(p.tables || []).flatMap((t) => [t.caption || "", (t.columns || []).filter(Boolean).join(" "), ...(t.rows || []).map((row) => row.filter(Boolean).join(" "))]),
+    ...(p.drawings || []).flatMap((d) => [d.summary || "", ...(d.labels || [])]), ...(p.people || []), ...(p.places || [])]);
+  return pages.length ? pages.filter(Boolean).join("\n") : opening.latex || "";
 }
 
 function listed(label, values, limit = 0) {
@@ -102,6 +113,8 @@ async function render() {
   const openings = volume.openings || [];
   const pages = scanPages(volume, parseRanges(entry.mirrored));
   const wanted = Number(param("scan"));
+  // Read now, because showing a scan replaces the address.
+  const find = param("find");
   const start = Math.max(0, openings.findIndex((o) => o.n === wanted));
   document.title = `${volume.title} · ${kind.name} ${volume.id} · The Edison Papers`;
   page.classList.add("doc-page");
@@ -112,7 +125,7 @@ async function render() {
     <ul class="facts">${volume.date ? `<li>${icon("calendar")}${esc(volume.date)}</li>` : ""}
       ${volume.subjects && volume.subjects.length ? `<li>${icon("tag")}${esc(volume.subjects.join(" · "))}</li>` : ""}
       <li>${icon("files")}${plural(openings.length, "scan")}</li></ul>
-    <div class="status-line" id="scan-status"></div>
+    <div class="status-line"><span id="scan-status"></span>${saveButton({ id: openings[start]?.id, title: volume.title }, "btn small")}</div>
   </div>
   ${mobileSwitch()}
   <div class="reader" data-show="scan">
@@ -123,7 +136,7 @@ async function render() {
         <button role="tab" aria-selected="false" data-tab="details" title="About this ${esc(noun)}">${icon("info")}<span class="lbl">About the ${esc(noun === "account book" ? "book" : noun)}</span></button>
         <button role="tab" aria-selected="false" data-tab="downloads" title="Download and cite">${icon("download")}<span class="lbl">Download &amp; cite</span></button></div>
       <div class="text-scroll">
-        <div data-panel="text"><div class="ledger" id="ledger" aria-live="polite"></div></div>
+        <div data-panel="text">${textTools({ value: find, unit: noun })}<p class="scan-hits" id="scan-hits" hidden></p><div class="ledger" id="ledger" aria-live="polite"></div></div>
         <div data-panel="details" hidden>${aboutBook(volume, entry)}</div>
         <div data-panel="downloads" hidden><div class="download-list">
           ${entry.pdf ? `<a class="download" id="dl-pdf" href="#">${icon("file-text")}<div><strong>PDF of the whole ${esc(noun)}</strong><span>Every scan's transcription, typeset</span></div></a>`
@@ -132,18 +145,41 @@ async function render() {
           <a class="download" id="dl-scan" target="_blank" rel="noopener" hidden>${icon("image")}<div><strong>This scan</strong><span>The full-size image, opened in a new tab</span></div></a>
         </div>
         <h3 style="margin:24px 0 4px">Cite this scan</h3><p class="cite" id="cite"></p>
-        <button class="btn" type="button" id="copy-cite">${icon("copy")}Copy citation</button></div>
+        <button class="btn" type="button" id="copy-cite">${icon("copy")}Copy citation</button>
+        ${["ris", "bib"].map((key) => `<button class="btn" type="button" data-cite="${key}">${icon("download")}${esc(FORMATS[key].label)}</button>`).join("\n        ")}</div>
       </div>
     </section>
   </div>
   <nav class="doc-nav" aria-label="${esc(kind.plural)}"><span></span>
-    <a class="btn link" href="collections.html#${kind.tab}">All ${esc(kind.plural.toLowerCase())}</a><span></span></nav>`;
+    <a class="btn link" href="collections.html#${kind.tab}">All ${esc(kind.plural.toLowerCase())}</a><span id="coins"></span></nav>`;
   wireHelp();
   wireTabs(page);
   if (entry.pdf) page.querySelector("#dl-pdf").href = (await datasetUrls(entry.pdf))[0];
   page.querySelector("#dl-json").href = (await datasetUrls(`volumes/${volume.id}/volume.json`))[0];
   const ledger = page.querySelector("#ledger");
   const scanDownload = page.querySelector("#dl-scan");
+  const words = openings.map(openingWords);
+  const saveControl = page.querySelector("[data-save]");
+  let viewer = null;
+  let tools = null;
+  let item = null;
+  // The words are looked for in every scan, since a volume's reader shows only one at a time.
+  let lookedFor = null;
+  const findScans = (terms) => {
+    // Turning to another scan asks again for the same words, and a long book takes a while to read through.
+    if (terms.join("\n") === lookedFor) return;
+    lookedFor = terms.join("\n");
+    const box = page.querySelector("#scan-hits");
+    const hits = terms.length ? words.map((text, n) => (findRanges(text, terms).length ? n : -1)).filter((n) => n >= 0) : [];
+    box.hidden = !terms.length;
+    box.innerHTML = !hits.length ? `Not found on any scan of this ${esc(noun)}.` : `Found on ${plural(hits.length, "scan")}: ${hits.slice(0, 40).map((n) =>
+      `<button type="button" class="btn small" data-scan="${n}">${esc(openings[n].n)}</button>`).join(" ")}${hits.length > 40 ? " and more" : ""}`;
+  };
+  page.querySelector("#scan-hits").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-scan]");
+    if (button) viewer?.show(Number(button.dataset.scan));
+  });
+  page.querySelectorAll("[data-cite]").forEach((b) => b.addEventListener("click", () => item && download([item], b.dataset.cite, item.id)));
   const show = (index) => {
     const current = openings[index];
     scanDownload.hidden = true;
@@ -155,14 +191,22 @@ async function render() {
       ${current.latex !== undefined && !(current.pages || []).length ? renderLatex(current.latex) : renderOpening(current.pages)}`;
     const address = new URL(volumeHref(volume.id, current.n, volume.collection), location.href).href;
     history.replaceState(null, "", address);
+    const summary = { id: current.id, title: `${volume.title}, scan ${current.n}`, date: volume.date || "", type: kind.name, folder: volume.id, folder_title: volume.title,
+      status, kind: volume.collection === "notebooks" ? "notebook" : "account", volume: volume.id, scan: current.n, thumb: pages[index].thumb || "",
+      thumb_from: /^https?:/.test(pages[index].thumb || "") ? "web" : "dataset" };
+    item = citable(summary, address);
+    if (saveControl) retarget(saveControl, summary);
+    page.querySelector("#coins").innerHTML = coins(item);
+    tools?.refresh();
     page.querySelector("#cite").textContent = citation(volume, current.n, address);
   };
   // The download offers whichever copy of the scan actually loaded: archive.org's, the mirror's or edisondigital's.
   const loaded = (url) => { scanDownload.href = url; scanDownload.hidden = false; };
-  new Viewer(page.querySelector(".scan-pane"), pages, { title: volume.title, unit: "scan", start, onShow: show, onLoad: loaded });
+  viewer = new Viewer(page.querySelector(".scan-pane"), pages, { title: volume.title, unit: "scan", start, onShow: show, onLoad: loaded });
+  tools = new TextTools(page.querySelector(".text-tools"), ledger, { onFind: findScans });
   wireSplitter(page.querySelector(".reader"), page.querySelector(".splitter"));
   wireFocus(page.querySelector("[data-act=focus]"));
-  wireMobileSwitch(page);
+  wireMobileSwitch(page, Boolean(find));
   page.querySelector("#copy-cite").addEventListener("click", async (event) => {
     const button = event.currentTarget;
     try { await navigator.clipboard.writeText(page.querySelector("#cite").textContent); button.lastChild.textContent = "Copied"; }

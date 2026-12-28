@@ -17,7 +17,10 @@ outlives both. The full design is in `docs/PLAN.md`; read it before starting a m
   - merges the two sources (ours wins, per field and per file);
   - writes per-folder JSON to Hugging Face;
   - writes the search database and our thumbnails to GitHub Pages.
-- **`web/`:** the site itself, in vanilla JS. Pages: landing page, search, topic, folder, document, account book.
+  - builds the people and places indexes (`builder/names.py`) and the open-data files (`builder/opendata.py`: CSV, letter
+    metadata, IIIF manifests, plain pages, sitemap).
+- **`web/`:** the site itself, in vanilla JS. Pages: landing page, search, topic, people, places, folder, document, account book,
+  notebook and My list.
 - **Hosting:** GitHub Pages (the app, search and thumbnails) and a Hugging Face dataset (records, images and
   PDFs). No domain, no server.
 
